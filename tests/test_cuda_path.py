@@ -119,6 +119,9 @@ def _fake_skintokens(monkeypatch):
     class LazyAsset:
         pass
 
+    class Asset(types.SimpleNamespace):
+        pass
+
     class Part:
         def __init__(self):
             self.datapath = types.SimpleNamespace(loader=None)
@@ -131,10 +134,13 @@ def _fake_skintokens(monkeypatch):
 
     class RigDatasetModule:
         def __init__(self, **kwargs):
-            pass
+            self.loader = kwargs["predict_dataset_config"]["articulation"].datapath.loader
 
         def predict_dataloader(self):
+            lazy = self.loader()
+            lazy.cls, lazy.path = "articulation", "a.read.npz"
             batch = {"vertices": FakeTensor(np.arange(6).reshape(2, 3), "vertices"), "cls": ["articulation"],
+                     "model_input": [types.SimpleNamespace(asset=lazy.load())],
                      "skeleton_tokens": FakeTensor([1], "skeleton_tokens"), "skeleton_mask": FakeTensor([1], "mask")}
             return {"articulation": iter([batch])}
 
@@ -149,7 +155,7 @@ def _fake_skintokens(monkeypatch):
                                                                                num_discrete=256))
     module("src.data.datapath", LazyAsset=LazyAsset)
     module("src.data.dataset", DatasetConfig=DatasetConfig, RigDatasetModule=RigDatasetModule)
-    module("src.rig_package.info.asset", Asset=lambda **k: types.SimpleNamespace(**k))
+    module("src.rig_package.info.asset", Asset=Asset)
     for name, made in modules.items():
         monkeypatch.setitem(sys.modules, name, made)
 

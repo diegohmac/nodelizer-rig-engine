@@ -1,4 +1,38 @@
-# Rig engine on Windows: test kit overlay
+# Rig engine on Windows
+
+## Rig Editor check
+
+Windows is untested until this kit runs on an NVIDIA computer.
+
+In PowerShell, open the prepared kit folder and run:
+
+```powershell
+.\package\python\tools\python.exe -I -B .\engine-kit\run_editor_kit.py
+```
+
+Send back `rig-editor-windows-results.json` from the folder printed at the end, even if a check fails. The file records the card, driver, each step's time and sampled peak video memory, and the engine's peak allocation when available. It checks the 22 SkinTokens bones and the 52 UniRig bones on `example_tira.glb`. The runner moves the joints first, by 2% of the character's height, then checks the exact names, parents, joint positions and weight rows in the result. It also checks the errors for a missing skeleton file and for bones the model can't keep. SkinTokens tests its token limit. UniRig tests the protocol's 1 MiB skeleton file limit and checks changed bones with a read file that represents an armature with a second root.
+
+### Prepare the folder
+
+Use the signed Windows kit as the starting point. Unpack this overlay into it. For the editor check, lay out the folders as follows:
+
+```text
+package\ENGINE.json
+package\engine\rigengine.py
+package\python\tools\python.exe
+engine-kit\run_editor_kit.py
+input\example_tira.glb
+kit\check.py
+run-restricted.exe
+weights\skintokens\
+weights\unirig\
+```
+
+- Use the signed Python folder from the Windows kit. Use Nodelizer's current signed `run-restricted.exe`, which accepts `--container`. The earlier launcher had a fixed container name.
+- Build the protocol 2 engine from the existing pinned downloads. From the kit folder, run `.\package\python\tools\python.exe rig-engine\build\build_engine.py --downloads downloads --root package --weights-out weights`. The build checks the pinned hashes. The editor check verifies both sets of weights again before it runs either model.
+- On the test computer, use the signed kit's existing `block-network.ps1` from inside `package\` so it blocks this copy of Python. The runner checks that Python is offline before starting a model. Keep Smart App Control in its current mode. Every engine step uses the app's `Nodelizer.RigEngine` AppContainer with the same folder grants as the app.
+
+## Earlier automatic rig check
 
 The earlier kits ran SkinTokens and UniRig on this computer and answered what an engine has to handle. This overlay brings the engine itself: the same two models, split so that Blender and PyTorch never share a process, every step started through the app's sandbox launcher. The job is to run it, fix what breaks, and send back one zip.
 

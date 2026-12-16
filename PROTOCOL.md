@@ -1,4 +1,4 @@
-# Rig engine protocol, version 1
+# Rig engine protocol, version 2
 
 The rig engine rigs a 3D character with SkinTokens or UniRig. The app runs it as a separate program, one step per process, each started through the app's sandbox: the launcher `run-restricted.exe` on Windows, `sandbox-exec` with the profile `mac/rig-engine.sb` on a Mac. Steps pass plain files to each other in one work folder. Blender (`bpy`) and PyTorch are never loaded in the same process: `read` and `write` load Blender, `rig` and `probe` load PyTorch. `protocol.schema.json` describes every line the engine prints; this file says what the lines mean.
 
@@ -13,7 +13,7 @@ One root folder holds everything that runs, so one read grant covers it. The app
   engine\                 this engine: rigengine.py, engine\, standin\, models\ (both models' code), docs
 ```
 
-`ENGINE.json` holds `engine_version`, `protocol` (1), `platform` (`win32-x64` or `darwin-arm64`), `models` (the models this root carries: both on Windows, `skintokens` alone on a Mac), `python` (`python/tools/python.exe`, or `python/bin/python3.11` on a Mac, relative to the root), `entry` (`engine/rigengine.py`), the models' commits (`unirig_commit` is null on a Mac), the SHA-256 of every input the build used, the patch list, the weights each model needs (`weights`: relative path and SHA-256, as in Weights below), and `longest_relative_path` with the `path_limit` it was checked against. A Mac root's also holds `minimum_macos` (`14.0`), the oldest macOS it runs on, for the release manifest to repeat so the app can check it before downloading (the app checks `ENGINE.json`'s again after unpacking): the newest `LC_BUILD_VERSION` minimum among the root's 264 Mach-O files (scipy's libraries and PyTorch's OpenMP runtime say 14.0; Python 11.0, Blender's module 11.2). It is declared in `build/mac/sources_mac.py` (`MIN_MACOS`), and the build reads every Mach-O file's headers (`build/mac/macho.py`) and fails if one needs a newer macOS.
+`ENGINE.json` holds `engine_version`, `protocol` (2), `platform` (`win32-x64` or `darwin-arm64`), `models` (the models this root carries: both on Windows, `skintokens` alone on a Mac), `python` (`python/tools/python.exe`, or `python/bin/python3.11` on a Mac, relative to the root), `entry` (`engine/rigengine.py`), the models' commits (`unirig_commit` is null on a Mac), the SHA-256 of every input the build used, the patch list, the weights each model needs (`weights`: relative path and SHA-256, as in Weights below), and `longest_relative_path` with the `path_limit` it was checked against. A Mac root's also holds `minimum_macos` (`14.0`), the oldest macOS it runs on, for the release manifest to repeat so the app can check it before downloading (the app checks `ENGINE.json`'s again after unpacking): the newest `LC_BUILD_VERSION` minimum among the root's 264 Mach-O files (scipy's libraries and PyTorch's OpenMP runtime say 14.0; Python 11.0, Blender's module 11.2). It is declared in `build/mac/sources_mac.py` (`MIN_MACOS`), and the build reads every Mach-O file's headers (`build/mac/macho.py`) and fails if one needs a newer macOS.
 
 No path below the root is longer than 160 characters: the build fails above that (`build/build_engine.py`, `PATH_LIMIT`). Windows' classic limit is 259 characters; the install path is 88 characters with the longest Windows user name (20) and a 15 character version, which leaves 171; 160 keeps 11 to spare for profile folders like `C:\Users\name.DOMAIN`. This engine folder's longest path is in `ENGINE.json` (85 characters for engine 0.1.0). The Python environment is placed by the release and isn't checked by this build; the Windows kit reports its longest path.
 
@@ -25,7 +25,7 @@ The weights are not in the root: they live in one folder per model, downloaded s
 python\tools\python.exe -I -B -u -X utf8 engine\rigengine.py probe [--light] [--work W] [--weights MODEL=FOLDER ...] [--verify-weights]
 python\tools\python.exe -I -B -u -X utf8 engine\rigengine.py read  --model M --input FILE --output W\a.read.npz --work W
 python\tools\python.exe -I -B -u -X utf8 engine\rigengine.py rig   --model M --input W\a.read.npz --output W\a.rig.npz --work W
-                                                                   --weights F --seed N [--keep-skeleton] [--standard-names on|off]
+                                                                   --weights F --seed N [--keep-skeleton | --skeleton FILE] [--standard-names on|off]
                                                                    [--stage skeleton|skin] [--cache C] [--device D] [--precision P]
 python\tools\python.exe -I -B -u -X utf8 engine\rigengine.py write --rig W\a.rig.npz [--input FILE] --output W\a.glb --work W
 ```
@@ -34,7 +34,7 @@ On a Mac the same, with `python/bin/python3.11` and forward slashes. Paths relat
 
 ## Output
 
-- **stdout** carries JSON lines and nothing else, one object per line, ASCII only. Every line has `type` (`progress`, `result` or `error`), `step`, `protocol` (1) and `seconds` since the step began. Anything a library prints, Blender's C code included, goes to stderr.
+- **stdout** carries JSON lines and nothing else, one object per line, ASCII only. Every line has `type` (`progress`, `result` or `error`), `step`, `protocol` (2) and `seconds` since the step began. Anything a library prints, Blender's C code included, goes to stderr.
 - **The first line** of every step is a `progress` line with `stage: "starting"`, `pid` and `engine_version`, sent before anything heavy loads. No `starting` line means the process could not start (the launcher's exit code says why); a `starting` line and then nothing means it crashed.
 - **The last line** is one `result` or one `error`. Nothing follows it.
 - **Heartbeat.** While a stage runs, a `progress` line repeating the current `stage` with `heartbeat: true` is sent whenever nothing was sent for 2 seconds, so there is a line at least every 5 seconds. It comes from a thread and each line is written whole under a lock, so lines never mix. It needs Python's lock, so a single library call that holds that lock for long could delay it; the Windows kit reports the longest silence per step.
@@ -98,19 +98,20 @@ The model makes the rig from a read file and writes a rig file (below). Before a
 | --- | --- |
 | `--weights F` | Required: this model's weights folder (Weights, below). Checked before PyTorch loads: missing files fail with `bad_weights` and their names. |
 | `--seed N` | Required, 0 to 4294967295. Same seed, same computer, same settings: the same rig (SkinTokens bit for bit; UniRig's skeleton bit for bit, its skin within a small run to run noise on the card). "Rig again" is a new seed. |
-| `--standard-names on\|off` | Default on. A made skeleton whose parent structure is exactly the Mixamo layout (22 bones, or 52 with fingers) gets the Mixamo names from the models' `configs/skeleton/mixamo.yaml` (`mixamorig:Hips` ...), for either model; any other skeleton keeps `bone_0` ... Whether the named bones also sit where the names say is reported (`placement_warnings`), never used to decide. |
-| `--keep-skeleton` | Skin the file's own skeleton, keeping its bone names and parents. SkinTokens gives the bones back at its own positions, up to 1.5 of its quantization steps from the file's. If the file has no skeleton, one is made and the result says so in `keep_skeleton`. If the model can't keep it, the step fails with `skeleton_not_kept`. |
-| `--stage skeleton\|skin` | UniRig only, required: which of its two passes (Sequences). |
+| `--standard-names on\|off` | Default on, or off with `--skeleton`. A made skeleton whose parent structure is exactly the Mixamo layout (22 bones, or 52 with fingers) gets the Mixamo names from the models' `configs/skeleton/mixamo.yaml` (`mixamorig:Hips` ...), for either model; any other skeleton keeps `bone_0` ... Whether the named bones also sit where the names say is reported (`placement_warnings`), never used to decide. |
+| `--keep-skeleton` | Skin the file's own skeleton, keeping its names, parents and exact joint positions. SkinTokens allows the returned bones to move up to `sqrt(3) * step + 1e-6` in its model frame before it restores the exact positions. If the file has no skeleton, one is made and the result says so in `keep_skeleton`. If the model can't keep it, the step fails with `skeleton_not_kept`. |
+| `--skeleton FILE` | Skin the skeleton in a JSON file inside the work folder (The skeleton file). Use with SkinTokens or UniRig's skin pass. Cannot be combined with `--keep-skeleton` or `--standard-names on`. |
+| `--stage skeleton\|skin` | UniRig requires one of these. SkinTokens accepts `skeleton` for skeleton generation and omits the option for a full rig or to skin a given skeleton. `skeleton` excludes `--keep-skeleton` and `--skeleton`. |
 | `--cache C` | A folder the app keeps between runs, for CUDA's compiled kernels. Without it they go under the work folder and are compiled again each run (a few seconds for UniRig's skin pass). Safe to reuse after a kill (Folders). |
 | `--device D` | `N` or `cuda:N`: the NVIDIA card, numbered as `probe`, NVML and `nvidia-smi` number them; `cuda`: the card with the most memory, the lowest number on a tie. `cpu`: the processor. `mps`: a Mac's GPU. Default: `cuda` on Windows, `cpu` on a Mac (Devices). A number with no card fails with `no_cuda`. |
 | `--precision P` | `bfloat16` or `float32`, for `cpu` and `mps` only, for measuring. Default: the device's own (Devices). On CUDA the models always run in their own bfloat16. |
 | `--memory fast\|lean` | A Mac only, for tests: the memory mode (Devices). Default: by the memory installed. Elsewhere `bad_arguments`. |
 
-Result: `model`, `output`, `seed`, `stage` (`final`, or `skeleton` for UniRig's first pass), `bones`, `skeleton` (`made` or `kept`), `names` (`standard`, `numbered`, `kept`, or `model` for UniRig's first pass), `standard_names` (`asked`, `matched`, `layout`, `placement_warnings`), `keep_skeleton` (a sentence when keeping was asked but the file had no skeleton), `keep_check` (how the kept bones compared), `input_skeleton_ignored` (SkinTokens: the file's own skeleton, not wanted, could not be read and was left out), `fingerprints` (short hashes of the sampled `points`, `tokens`, `joints` and `skin`, the same hashing as the Windows kit's `st_rig.py`, for comparing runs), `memory` (the `card` line's fields, `needs_free_bytes`, `peak_allocated_bytes`, `peak_reserved_bytes`; off CUDA they mean what Devices says), `cache` (with `--cache`: `stale_markers`, `cuda_cache_emptied`), `python`, `torch`, `cuda`.
+Result: `model`, `output`, `seed`, `stage` (`final` or `skeleton`), `bones`, `skeleton` (`made` or `kept`), `names` (`standard`, `numbered`, `kept`, or `model` for UniRig's first pass), `standard_names` (`asked`, `matched`, `layout`, `placement_warnings`), `keep_skeleton` (a sentence when keeping was asked but the file had no skeleton), `keep_check` (how the kept bones compared), `input_skeleton_ignored` (SkinTokens: the file's own skeleton, not wanted, could not be read and was left out), `fingerprints` (short hashes of the sampled `points`, `tokens`, `joints` and `skin`, the same hashing as the Windows kit's `st_rig.py`, for comparing runs), `skeleton_tokens` (SkinTokens skeleton stage, tokens through the end of the skeleton, with no `fingerprints.skin`), `given: true` (with `--skeleton`, with both `skeleton` and `names` set to `kept`), `memory` (the `card` line's fields, `needs_free_bytes`, `peak_allocated_bytes`, `peak_reserved_bytes`; off CUDA they mean what Devices says), `cache` (with `--cache`: `stale_markers`, `cuda_cache_emptied`), `python`, `torch`, `cuda`.
 
 ### write
 
-Blender writes the rig onto the original model file with the model's own export code and writes a `.glb`: the original mesh, materials and textures (an OBJ's `.mtl` and texture files included), with the new armature and weights (at most 4 bones per vertex). For UniRig's first pass it writes the skeleton `.fbx` instead, from the rig file alone (no `--input`).
+Blender writes the rig onto the original model file with the model's own export code and writes a `.glb`: the original mesh, materials and textures (an OBJ's `.mtl` and texture files included), with the new armature and weights (at most 4 bones per vertex). For UniRig's first pass it writes the skeleton `.fbx` instead, from the rig file alone (no `--input`). A SkinTokens skeleton stage has no skin and `write` returns `bad_input` for it.
 
 Result: `model`, `stage`, `output`, `bytes`, `sha256` (of the output file, so the app can check the file it takes is the one written), `names`, `skeleton`, and for a `.glb` `bones`, `extra_bones`, `meshes`, `materials`, `images`. The step reads its own `.glb` back and fails unless every bone of the rig is in it by name. `extra_bones` is `["neutral_bone"]` when Blender's glTF export added that bone because some vertices have no weight at all; that is reported, not refused.
 
@@ -124,6 +125,13 @@ What the app runs for each choice. `W` is the run's work folder, `IN` the person
 | SkinTokens, keep | `read` → `rig --weights WS --keep-skeleton` → `write --input IN` |
 | UniRig, make | `read --model unirig --input IN` → `rig --stage skeleton --weights WU` → `write --output W\skeleton.fbx` (no `--input`) → `read --model unirig --input W\skeleton.fbx` → `rig --stage skin --weights WU` → `write --input IN` |
 | UniRig, keep | `read --model unirig --input IN` → `rig --stage skin --keep-skeleton --weights WU` → `write --input IN` |
+
+For an editor run, `IN` is a GLB with one mesh, one node without a transform, and model space positions and normals. Run `read` for the selected model, then one of these commands. The editor uses the rig file directly.
+
+| Job | SkinTokens rig options | UniRig rig options |
+| --- | --- | --- |
+| Make a skeleton | `--stage skeleton` | `--stage skeleton` |
+| Skin a given skeleton | `--skeleton W/s.json` | `--stage skin --skeleton W/s.json` |
 
 UniRig's six steps are its own five (extract, skeleton, extract of the skeleton file, skin, merge) with the same files in between; its skeleton and skin passes export through Blender, which here happens in a `write` step. Pass the same seed to both of UniRig's rig steps. For "rig again", a read file of the same model file and model can be used again; outputs are never overwritten, so use new names or a new work folder.
 
@@ -290,7 +298,7 @@ Every `error` line has `code` and `message` (for the log, not for people). Some 
 | `bad_input` | An input file is missing, unreadable, of an unsupported kind, a link, not a plain array file, or not what this step expects (for example a read file made for the other model). | `path` |
 | `read_failed` | Blender could not read the model file. | |
 | `no_mesh` | The model file has no mesh with faces. | |
-| `skeleton_not_kept` | The skeleton could not be kept: the model gave back other bones than the file has (SkinTokens: a different count, order or parents, or a bone more than 1.5 quantization steps away; UniRig: bones it dropped, such as a second root). | `keep_check` |
+| `skeleton_not_kept` | The model could not keep the bones. `reason` is `too_many` when SkinTokens runs out of tokens, `changed` when the count, order or parents differ or the skeleton cannot be taken, and `moved` when a joint moves past the model's tolerance. `keep_check` reports the comparison when available. | `reason`, `keep_check` |
 | `no_cuda` | No NVIDIA card PyTorch can use: no card, no card with the asked number, a driver too old for this PyTorch, or a card it has no code for. With `--device mps`: PyTorch can't use the Mac's GPU. | `torch`, `built_for`, `devices` |
 | `model_unavailable` | The model doesn't run here: UniRig needs an NVIDIA card, so on a Mac every step refuses it, and elsewhere `rig` refuses it on `cpu` or `mps`. Sent before anything loads. | |
 | `out_of_memory` | The card or the computer ran out of memory. On Windows the card itself rarely reports this; see the `card` line. | |
@@ -317,16 +325,22 @@ SkinTokens (`BpyParser.load`'s Asset, field for field, each array in the dtype i
 
 UniRig (its extract step's `raw_data.npz`): `vertices` (N×3 float32), `vertex_normals` (N×3 float32), `faces` (F×3 int64), `face_normals` (F×3 float32), `armature_bone_count` (int); with a skeleton `joints` (J×3 float32), `tails` (J×3 float32), `parents` (J, int64, -1 for the root), `names` (J, text), `matrix_local` (J×4×4 float32), `skin` (N×J float32).
 
+## The skeleton file
+
+`--skeleton` takes an absolute path to a UTF-8 JSON file of at most 1 MiB inside the work folder. Its fields are `format` (`rig-engine/skeleton/1`), `names`, `parents`, `joints` and `tails`. The four arrays have equal lengths and at least two bones. Names are unique and have 1 to 100 characters. Only the first parent is `-1` and every later parent is an index smaller than its child's. Each head and tail is a triple of finite numbers in the read file's frame. For the editor's GLB, convert `[x, y, z]` to `[x, -z, y]` for Blender's Z up frame.
+
+Invalid files return `bad_input`. When the read file already has a skeleton, the given skeleton takes its place for this run. The read file stays reusable.
+
 ## The rig file
 
 A `.npz` file of plain arrays, like the read file.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `format` | text | `rig-engine/rig/1` |
+| `format` | text | `rig-engine/rig/2` |
 | `model` | text | `skintokens` or `unirig` |
 | `engine_version` | text | |
-| `stage` | text | `final`, or `skeleton` for UniRig's first pass |
+| `stage` | text | `final` or `skeleton` |
 | `seed` | int | the run's seed; `write` seeds the export with it, so a rig file always writes the same file |
 | `skeleton` | text | `made` or `kept` |
 | `names_source` | text | `standard`, `numbered`, `kept`, or `model` |
@@ -334,9 +348,11 @@ A `.npz` file of plain arrays, like the read file.
 | `parents` | J, int32 | each bone's parent, -1 for the one root |
 | `joints` | J×3 float | bone heads, in the model's own frame (the character fitted into a unit cube) |
 | `vertices` | N×3 float | the model's copy of the mesh, in that frame |
-| `skin` | N×J float | weights per vertex of `vertices` (not for UniRig's first pass) |
+| `skin` | N×J float | weights per vertex of `vertices`, in the order of `names`. Present in the final stage. |
+| `vertices_read` | N×3 float | the same rows as `vertices`, with the model's preprocessing inverted into the read file's frame |
+| `joints_read` | J×3 float | the same bones as `joints` in the read file's frame, exact when a skeleton is kept |
 
-The model's own frame and mesh are kept because `write` runs the model's own transfer, which fits them onto the original file. SkinTokens adds `matrix_local` (J×4×4 float32, `joints` with identity rotations, as its export reads them). UniRig adds `faces` (F×3), `tails` (J×3, final stage) and `export_options` (text: JSON of the remaining arguments of its `.fbx` export).
+The model's own frame and mesh are kept because `write` runs the model's own transfer, which fits them onto the original file. SkinTokens adds `matrix_local` (J×4×4 float, `joints` with identity rotations, as its export reads them). UniRig adds `faces` (F×3), `tails` (J×3, final stage) and `export_options` (text: JSON of the remaining arguments of its `.fbx` export). The UniRig driver records the permutation during preprocessing and restores the input order for joints, tails, parents and skin columns. Both drivers keep model space arrays for `write`.
 
 ## Repeatability
 

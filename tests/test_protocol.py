@@ -3,12 +3,13 @@ layouts, and PROTOCOL.md kept in step with the code."""
 import json
 import re
 import sys
+import zipfile
 
 import numpy as np
 import pytest
 
 import rigfiles
-from conftest import REPO, run_python, run_step
+from conftest import REPO, run_python, run_step, schema_validator
 
 sys.path.insert(0, str(REPO))
 from engine import events, layout, plainnpz, workspace  # noqa: E402
@@ -107,6 +108,167 @@ def test_rig_option_checks(engine, work):
     _error(run_step(engine, *no_weights, "--model", "skintokens", "--seed", "1"), "bad_arguments", 2)
 
 
+def _skeleton_doc(**fields):
+    return dict({"format": "rig-engine/skeleton/1", "names": ["Hips", "Tail"], "parents": [-1, 0],
+                 "joints": [[0, 0, 0], [0, 0, 1]], "tails": [[0, 0, 1], [0, 0, 2]]}, **fields)
+
+
+def _rig_options(work, model):
+    read = _read_file(work / "a.read.npz", model=model)
+    return ["rig", "--input", read, "--output", work / "a.rig.npz", "--work", work, "--model", model,
+            "--seed", "1", "--weights", work / "absent"]
+
+
+@pytest.mark.parametrize("model,stage", [("skintokens", []), ("unirig", ["--stage", "skin"])])
+def test_given_skeleton_options(engine, work, model, stage):
+    path = work / "bones.json"
+    path.write_text(json.dumps(_skeleton_doc()), encoding="utf-8")
+    base = _rig_options(work, model)
+    supplied = ["--skeleton", path]
+    for opts in ([], ["--standard-names", "off"]):
+        _error(run_step(engine, *base, *stage, *supplied, *opts), "bad_weights")
+    for conflict in (["--keep-skeleton"], ["--standard-names", "on"]):
+        _error(run_step(engine, *base, *stage, *supplied, *conflict), "bad_arguments", 2)
+    _error(run_step(engine, *base, "--stage", "skeleton", *supplied), "bad_arguments", 2)
+    _error(run_step(engine, *base, "--stage", "skeleton", "--keep-skeleton"), "bad_arguments", 2)
+    _error(run_step(engine, *base, "--stage", "skeleton"), "bad_weights")
+
+
+@pytest.mark.parametrize("key,value", [
+    ("format", "rig-engine/skeleton/2"), ("extra", 0),
+    ("names", ["Hips", "Hips"]), ("names", ["", "Tail"]), ("names", ["x" * 101, "Tail"]),
+    ("names", ["Hips", 3]), ("parents", [-1, -1]), ("parents", [-1, 1]), ("parents", [-1, 2]),
+    ("parents", [0, -1]), ("parents", [-1, False]), ("parents", [-1]), ("joints", [[0, 0, 0]]),
+    ("joints", [[0, 0, 0], [0, 1]]), ("joints", [[0, 0, 0], [0, 0, float("nan")]]),
+    ("joints", [[0, 0, 0], [0, 0, float("inf")]]), ("tails", [[0, 0, 0], [0, 0, "1"]]),
+    ("tails", [[0, 0, 0], [0, 0, True]]),
+])
+def test_invalid_skeleton_data(engine, work, key, value):
+    path = work / "bones.json"
+    path.write_text(json.dumps(_skeleton_doc(**{key: value})), encoding="utf-8")
+    error = _error(run_step(engine, *_rig_options(work, "skintokens"), "--skeleton", path), "bad_input")
+    assert error["path"] == str(path)
+
+
+def test_skeleton_file_needs_two_bones(engine, work):
+    path = work / "one.json"
+    path.write_text(json.dumps(_skeleton_doc(names=["Hips"], parents=[-1],
+                                            joints=[[0, 0, 0]], tails=[[0, 0, 1]])), encoding="utf-8")
+    error = _error(run_step(engine, *_rig_options(work, "skintokens"), "--skeleton", path), "bad_input")
+    assert "at least two" in error["message"]
+
+
+def test_skeleton_file_boundary(engine, work, tmp_path):
+    base = _rig_options(work, "skintokens")
+    valid = json.dumps(_skeleton_doc()).encode("utf-8")
+    outside = tmp_path / "bones.json"
+    outside.write_bytes(valid)
+    link = work / "linked.json"
+    link.symlink_to(outside)
+    folder_link = work / "outside"
+    folder_link.symlink_to(tmp_path, target_is_directory=True)
+    inside = work / "bones.json"
+    for bad_path in (outside, link, folder_link / "bones.json", inside):
+        _error(run_step(engine, *base, "--skeleton", bad_path), "bad_input")
+    _error(run_step(engine, *base, "--skeleton", "bones.json"), "bad_arguments", 2)
+    exact_limit = valid.ljust(1024 * 1024, b" ")
+    inside.write_bytes(exact_limit)
+    _error(run_step(engine, *base, "--skeleton", inside), "bad_weights")
+    for bad_data in (exact_limit + b" ", valid[:-1], valid + b"\xff", b"[]",
+                     valid.replace(b'"names":', b'"names": [], "names":')):
+        inside.write_bytes(bad_data)
+        _error(run_step(engine, *base, "--skeleton", inside), "bad_input")
+
+
+@pytest.mark.parametrize("model,stage,given", [
+    ("skintokens", "skeleton", False), ("skintokens", None, True), ("unirig", "skin", True),
+])
+def test_protocol_2_rig_result_and_file(work, monkeypatch, model, stage, given):
+    from types import SimpleNamespace
+
+    from engine import cli
+    from engine.skintokens import rig as skintokens
+    from engine.steps import rig
+    from engine.unirig import rig as unirig
+
+    argv = _rig_options(work, model)
+    if stage is not None:
+        argv.extend(("--stage", stage))
+    if given:
+        path = work / "bones.json"
+        path.write_text(json.dumps(_skeleton_doc()), encoding="utf-8")
+        argv.extend(("--skeleton", path))
+    args = cli.build_parser().parse_args(list(map(str, argv)))
+    raw_read = (work / "a.read.npz").read_bytes()
+    monkeypatch.setattr(rig.workspace, "set_environment", lambda *a: None)
+    monkeypatch.setattr(rig.workspace, "check_code", lambda *a: work)
+    monkeypatch.setattr(rig.weights, "folder", lambda *a: work)
+    stats = dict(device=0, free_bytes=100, total_bytes=100, card="test")
+    mock_cuda = SimpleNamespace(max_memory_allocated=lambda *a: 1, max_memory_reserved=lambda *a: 1)
+    monkeypatch.setattr(rig.torchenv, "import_torch", lambda: SimpleNamespace(cuda=mock_cuda))
+    monkeypatch.setattr(rig.torchenv, "card", lambda *a: stats)
+    monkeypatch.setattr(rig.torchenv, "versions", lambda *a: dict(python="3", torch="2"))
+
+    def fake_rig(_root, _weights, _path, arrays, *options, **kwargs):
+        assert (kwargs["given"] is not None) == given
+        assert bool(arrays["has_skeleton"]) == given
+        assert options[2 if model == "skintokens" else 3] == (not given)
+        joints = kwargs["given"]["joints"] if given else np.array([[0., 0, 0], [1., 0, 1]])
+        local = np.repeat(np.eye(4)[None], 2, axis=0)
+        local[:, :3, 3] = joints
+        made = dict(matrix_local=local, parents=np.array([-1, 0]), joint_names=np.array(["Hips", "Tail"]),
+                    vertices=arrays["vertices"], skin=np.ones((10, 2)) / 2)
+        result_stage = "skeleton" if stage == "skeleton" else "final"
+        skeleton, names = ("kept", "kept") if given else ("made", "numbered")
+        if model == "skintokens":
+            generated = rigfiles.skintokens_rig_from_read(made, skeleton=skeleton, names_source=names)
+            if result_stage == "skeleton":
+                generated["stage"] = plainnpz.text(result_stage)
+                del generated["skin"]
+        else:
+            generated = rigfiles.unirig_rig_from_read(dict(made, names=made["joint_names"], faces=arrays["faces"],
+                                                           joints=joints, tails=kwargs["given"]["tails"]),
+                                                       result_stage, skeleton=skeleton, names_source=names)
+        info = dict(stage=result_stage, bones=2, skeleton=skeleton, names=names, fingerprints={})
+        if result_stage == "skeleton":
+            info["skeleton_tokens"] = 9
+        return generated, info
+
+    monkeypatch.setattr(skintokens if model == "skintokens" else unirig, "rig", fake_rig)
+    info = rig.run(args, SimpleNamespace(progress=lambda *args, **fields: None))
+    result = dict(info, type="result", step="rig", protocol=2, seconds=0, forbidden_modules_loaded=[])
+    schema_validator().validate(result)
+    assert result.get("given") is (True if given else None)
+    assert (work / "a.read.npz").read_bytes() == raw_read
+    output = plainnpz.load(work / "a.rig.npz")
+    assert plainnpz.as_text(output["format"]) == "rig-engine/rig/2"
+    np.testing.assert_array_equal(output["vertices_read"], plainnpz.load(work / "a.read.npz")["vertices"])
+    if given:
+        np.testing.assert_array_equal(output["joints_read"], _skeleton_doc()["joints"])
+
+
+def test_a_reindexed_table_is_written_in_row_order(tmp_path):
+    """Both models put a given skeleton's bones back in order with skin[:, order], which NumPy makes in
+    column order. The app's reader takes row order only, so the writer must never pass that on."""
+    skin = np.arange(12, dtype=np.float32).reshape(4, 3)[:, np.array([2, 0, 1])]
+    assert not skin.flags.c_contiguous
+    plainnpz.save(tmp_path / "a.npz", {"skin": skin})
+    with zipfile.ZipFile(tmp_path / "a.npz") as archive, archive.open("skin.npy") as entry:
+        assert np.lib.format.read_magic(entry) == (1, 0)
+        assert np.lib.format.read_array_header_1_0(entry)[:2] == ((4, 3), False)
+    np.testing.assert_array_equal(plainnpz.load(tmp_path / "a.npz")["skin"], skin)
+
+
+def test_skeleton_not_kept_reason_is_required():
+    base = dict(type="error", step="rig", protocol=2, seconds=0, code="skeleton_not_kept", message="kept check")
+    validator = schema_validator()
+    assert not validator.is_valid(base)
+    assert not validator.is_valid(dict(base, reason="unavailable"))
+    assert not validator.is_valid(dict(base, code="bad_input", reason="moved"))
+    for reason in ("too_many", "changed", "moved"):
+        validator.validate(dict(base, reason=reason, keep_check={}))
+
+
 def test_rig_refuses_a_read_file_for_the_other_model(engine, work):
     read = _read_file(work / "x.read.npz", model="unirig")
     error = _error(run_step(engine, "rig", "--model", "skintokens", "--input", read, "--output",
@@ -187,7 +349,7 @@ def test_probe_without_a_card(engine, work):
                    "--weights", f"unirig={work / 'none'}", "--verify-weights")
     result = run.result
     assert result["cuda_available"] is False and result["devices"] == [] and result["default_device"] is None
-    assert result["package"]["protocol"] == 1 and result["package"]["python"] == "python/tools/python.exe"
+    assert result["package"]["protocol"] == 2 and result["package"]["python"] == "python/tools/python.exe"
     st, ur = result["models"]["skintokens"], result["models"]["unirig"]
     assert st["code"] and st["weights"] is False and st["needs_free_bytes"] == int(5.5 * 2**30)
     assert all(f["present"] and not f["ok"] for f in st["verified"].values())
@@ -258,6 +420,16 @@ def test_rig_layout_checks():
         "matrix_local": np.tile(np.eye(4), (3, 1, 1)), "parents": np.array([-1, 0, 1]),
         "joint_names": plainnpz.texts(["a", "b", "c"]), "vertices": np.zeros((4, 3)), "skin": np.ones((4, 3)) / 3})
     assert layout.check_rig(rig) == ("skintokens", "final")
+    stage = dict(rig, stage=plainnpz.text("skeleton"))
+    stage.pop("skin")
+    assert layout.check_rig(stage) == ("skintokens", "skeleton")
+    for key in ("vertices_read", "joints_read"):
+        missing = dict(rig)
+        missing.pop(key)
+        with pytest.raises(events.EngineError, match=key):
+            layout.check_rig(missing)
+        with pytest.raises(events.EngineError, match=key):
+            layout.check_rig(dict(rig, **{key: np.full_like(rig[key], np.inf)}))
     for change, message in [({"parents": np.array([-1, -1, 1], np.int32)}, "one root"),
                             ({"names": plainnpz.texts(["a", "a", "c"])}, "repeated"),
                             ({"skin": np.full((4, 3), np.nan)}, "not numbers"),
@@ -373,7 +545,7 @@ def test_events_are_single_json_lines(tmp_path):
     lines = stream.getvalue().splitlines()
     assert len(lines) == 2 and all(line.isascii() for line in lines)
     first = json.loads(lines[0])
-    assert first["free_bytes"] == 5 and first["card"] == "Zé" and first["protocol"] == 1
+    assert first["free_bytes"] == 5 and first["card"] == "Zé" and first["protocol"] == 2
     with pytest.raises(ValueError):
         events.EngineError("no_such_code", "x")
 

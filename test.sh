@@ -12,6 +12,7 @@
 # Reference data (the Windows kit's input models and the earlier results) is read from the folders in
 # tests/data.env, or from these variables: RIG_INPUT_HOST, RIG_NATIVE_HOST, RIG_FINAL_HOST.
 # RIG_DOWNLOADS_HOST may point at a folder that already holds the pinned archives.
+# RIG_TEST_OFFLINE=1 uses the existing test image and checks the archives without network access.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -32,11 +33,18 @@ for name in RIG_INPUT_HOST RIG_NATIVE_HOST RIG_FINAL_HOST; do
 done
 
 echo "== image"
-docker build --quiet --platform "$PLATFORM" -t "$IMAGE" tests/docker >/dev/null
+archive_network=()
+if [ "${RIG_TEST_OFFLINE:-0}" = "1" ]; then
+  docker image inspect "$IMAGE" >/dev/null
+  archive_network=(--network none)
+else
+  docker build --quiet --platform "$PLATFORM" -t "$IMAGE" tests/docker >/dev/null
+fi
 
 echo "== pinned code archives"
 mkdir -p "$DOWNLOADS"
-docker run --rm --platform "$PLATFORM" -v "$HERE:/repo:ro" -v "$DOWNLOADS:/downloads" "$IMAGE" \
+docker run --rm --platform "$PLATFORM" "${archive_network[@]+"${archive_network[@]}"}" \
+  -v "$HERE:/repo:ro" -v "$DOWNLOADS:/downloads" "$IMAGE" \
   python -I /repo/build/build_engine.py --downloads /downloads --fetch-only
 
 echo "== package root (no network; no weights: they live outside the root)"

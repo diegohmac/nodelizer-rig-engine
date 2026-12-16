@@ -40,7 +40,8 @@ def save(path, arrays):
     for key, value in arrays.items():
         if value is None:
             continue
-        value = np.asarray(value)
+        # In row order always: NumPy writes a reindexed table in column order, which readers refuse.
+        value = np.asarray(value, order="C")
         if value.dtype == object:
             raise TypeError(f"{key} is an object array; it would need pickle")
         if value.dtype.kind not in "biufUS":

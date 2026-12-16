@@ -9,6 +9,7 @@ Arrays keep their dtype. Parents (a list with None for the root) are stored as i
 as text; the scalar options as one JSON text.
 """
 import json
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -20,6 +21,47 @@ OPTION_ARGUMENTS = ("extrude_size", "group_per_vertex", "add_root", "do_not_norm
 # _export_fbx's own defaults, so an argument a caller left out is recorded with its value
 DEFAULTS = dict(faces=None, extrude_size=0.03, group_per_vertex=-1, add_root=False, do_not_normalize=False,
                 use_extrude_bone=True, use_connect_unique_child=True, extrude_from_parent=True, tails=None)
+
+
+class Preprocessing:
+    def __init__(self):
+        self.read_to_model = np.eye(4)
+        self.order = None
+
+    @contextmanager
+    def record(self, asset_type, affine_type):
+        set_order = asset_type.set_order_by_names
+        transform = affine_type.transform
+
+        def capture_order(asset, new_names):
+            # set_order_by_names uses this mapping for joints, tails, parents and skin.
+            # The exporter's names are reloaded from disk and never go through it.
+            indices = {name: index for index, name in enumerate(asset.names)}
+            order = np.array([indices[name] for name in new_names], dtype=np.intp)
+            self.order = order if self.order is None else self.order[order]
+            return set_order(asset, new_names)
+
+        def capture_transform(augment, asset, **kwargs):
+            transform(augment, asset, **kwargs)
+            self.read_to_model = augment.trans_vertex @ self.read_to_model
+
+        asset_type.set_order_by_names = capture_order
+        affine_type.transform = capture_transform
+        try:
+            yield
+        finally:
+            asset_type.set_order_by_names = set_order
+            affine_type.transform = transform
+
+
+def restore_order(arrays, order):
+    """Return each joint axis and each parent index to the read file's order."""
+    restore = np.argsort(order)
+    parents = arrays["parents"][restore]
+    arrays["parents"] = np.where(parents == -1, -1, order[parents]).astype(np.int32)
+    arrays["joints"] = arrays["joints"][restore]
+    arrays["tails"] = arrays["tails"][restore]
+    arrays["skin"] = arrays["skin"][:, restore]
 
 
 class Recorder:

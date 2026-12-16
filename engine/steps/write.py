@@ -16,6 +16,8 @@ def run(args, events):
     rig_path = workspace.input_file(args.rig, (".npz",), "rig file")
     arrays = plainnpz.load(rig_path, "rig file")
     model, stage = layout.check_rig(arrays)
+    if model == "skintokens" and stage == "skeleton":
+        raise EngineError("bad_input", "a SkinTokens skeleton stage has no skin to write", path=str(rig_path))
     devices.require_model(model, None, sys.platform)
     if stage == "final":
         if not args.input:

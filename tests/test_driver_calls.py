@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import REPO, run_python
+
 DRIVERS = {
     "skintokens": ["read.py", "rig.py", "write.py", "asset_io.py"],
     "unirig": ["read.py", "rig.py", "write.py", "capture.py"],
@@ -116,3 +118,14 @@ def test_driver_imports_and_keywords(engine, model, driver):
         checked += 1
     if driver in ("rig.py", "write.py", "read.py"):
         assert checked, f"{driver}: no call into the model's code was checked"
+
+
+@pytest.mark.parametrize("model,action", [
+    ("skintokens", "skeleton"), ("skintokens", "keep"), ("skintokens", "refusals"),
+    ("unirig", "skeleton"), ("unirig", "skin"),
+])
+def test_protocol_2_driver(engine, work, model, action):
+    # Each model owns the same package name. Run them in their own process, as the engine does.
+    result = run_python("import runpy, sys; script = sys.argv.pop(1); runpy.run_path(script, run_name='__main__')",
+                        REPO / "tests" / "driver_standins.py", model, action, engine, work)
+    assert result == {"passed": True}

@@ -1,4 +1,6 @@
 {
+ "engine_version": "0.3.0",
+ "protocol": 2,
  "seed": 12345,
  "source": "dist/rig-native-results (Windows round, RTX 5090, driver 610.88): output/report.json, st_fresh run a and st_edited; UniRig skeletons read from output/ur_full/<character>_a/skeleton.fbx with this engine's read step",
  "skintokens": {

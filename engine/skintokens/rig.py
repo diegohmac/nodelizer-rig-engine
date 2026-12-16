@@ -11,11 +11,12 @@ On CUDA (`device` is the card's number) every call is as it was. On the processo
 (`device` is an engine.devices.Device), _adapt points SkinTokens' own torch.autocast('cuda', ...) at that
 device first, and the model loads there in the device's number type (engine/devices.py, PRECISION).
 """
+import math
 import os
 
 import numpy as np
 
-from .. import fingerprint, modelpath, names, plainnpz, seeding
+from .. import coordinates, fingerprint, modelpath, names, plainnpz, seeding
 from ..events import EngineError, log, model_failure, weights_failure
 from . import asset_io
 
@@ -116,10 +117,17 @@ def _fetch(read_path, arrays, with_skeleton, model, tokenizer, transform, seed, 
 
     fields = asset_io.asset_fields(arrays, with_skeleton=with_skeleton)
 
+    class ReadAsset(Asset):
+        read_to_model = np.eye(4)
+
+        def transform(self, trans):
+            super().transform(trans)
+            self.read_to_model = trans @ self.read_to_model
+
     class ReadFileAsset(LazyAsset):
         def load(self):
-            asset = Asset(**{key: (value.copy() if isinstance(value, (np.ndarray, list)) else value)
-                             for key, value in fields.items()})
+            asset = ReadAsset(**{key: (value.copy() if isinstance(value, (np.ndarray, list)) else value)
+                                 for key, value in fields.items()})
             asset.cls = self.cls
             asset.path = self.path
             return asset
@@ -143,7 +151,98 @@ def _fetch(read_path, arrays, with_skeleton, model, tokenizer, transform, seed, 
         torch.mps.set_rng_state(state)
 
 
-def rig(root, weights_folder, read_path, arrays, seed, keep_skeleton, standard_names, torch, device, events):
+def _skeleton_only(model, tokenizer, batch):
+    from src.model.tokenrig import VocabSwitchingLogitsProcessor
+
+    upstream = VocabSwitchingLogitsProcessor.__call__
+
+    def finish_completed_beams(self, input_ids, scores):
+        done = (input_ids == self.switch_token_id).any(dim=1)
+        # The upstream processor would already start the skin on these beams.
+        if not bool(done.all()):
+            scores[~done] = upstream(self, input_ids[~done], scores[~done])
+        scores[done] = float("-inf")
+        scores[done, self.eos_token_id] = 0
+        return scores
+
+    VocabSwitchingLogitsProcessor.__call__ = finish_completed_beams
+    try:
+        result = model.generate(vertices=batch["vertices"][0], normals=batch["normals"][0], cls=batch["cls"][0],
+                                only_ids=True, **batch["generate_kwargs"])
+    finally:
+        VocabSwitchingLogitsProcessor.__call__ = upstream
+    ids = result.output_ids.detach().cpu().numpy()
+    ends = np.flatnonzero(ids == tokenizer.eos)
+    if not len(ends):
+        raise EngineError("rig_failed", "SkinTokens made no complete skeleton")
+    count = int(ends[0]) + 1
+    return tokenizer.detokenize(ids=ids[:count]), count
+
+
+def _parents(values):
+    return np.array([-1 if p is None else int(p) for p in values], dtype=np.int32)
+
+
+def _check_kept(out, file_joints, file_parents, tokenizer):
+    joints = np.asarray(out.joints, dtype=np.float64)
+    low, high = tokenizer.continuous_range
+    step = (high - low) / tokenizer.num_discrete
+    same_count = joints.shape == file_joints.shape
+    parents_equal = np.array_equal(_parents(out.parents), file_parents)
+    worst = float(np.linalg.norm(joints - file_joints, axis=1).max()) if same_count else None
+    report = dict(file_bones=len(file_joints), bones=len(joints), quantization_step=step,
+                  worst_bone_distance=worst if worst is None or math.isfinite(worst) else None,
+                  parents_equal=parents_equal)
+    if not same_count or not parents_equal:
+        reason = "changed"
+    elif not math.isfinite(worst) or worst > math.sqrt(3) * step + 1e-6:
+        reason = "moved"
+    else:
+        return report
+    raise EngineError("skeleton_not_kept", "the bones SkinTokens gave back are not the file's bones",
+                      reason=reason, keep_check=report)
+
+
+def _token_limit(bones):
+    return EngineError("skeleton_not_kept", "SkinTokens ran out of tokens for the file's skeleton",
+                       reason="too_many", keep_check={"file_bones": bones})
+
+
+def _skin_kept(model, tokenizer, batch, source):
+    from src.rig_package.info.asset import Asset
+
+    if "skeleton_tokens" not in batch:
+        raise EngineError("skeleton_not_kept", "SkinTokens made no tokens from the file's skeleton", reason="changed")
+    mask = batch["skeleton_mask"][0] == 1
+    tokens = batch["skeleton_tokens"][0][mask].cpu().numpy()
+    joints, parents = np.asarray(source.joints), _parents(source.parents)
+    if len(tokens) + len(joints) * model.tokens_per_skin > batch["generate_kwargs"]["max_length"]:
+        raise _token_limit(len(joints))
+    try:
+        decoded = tokenizer.detokenize(ids=tokens)
+    except Exception as error:
+        failure = model_failure(error, "SkinTokens could not read the file's skeleton tokens")
+        if failure.code != "rig_failed":
+            raise failure
+        raise EngineError("skeleton_not_kept", failure.message, reason="changed") from error
+    _check_kept(decoded, joints, parents, tokenizer)
+    try:
+        result = model.predict_step(batch, skeleton_tokens=[tokens])["results"][0]
+    except Exception as error:
+        raise model_failure(error, "SkinTokens failed to skin the file's skeleton")
+    report = _check_kept(result.detokenize_output, joints, parents, tokenizer)
+    if result.skin_pred is None:
+        raise _token_limit(len(joints))
+    # Match predict_step's interpolation, with the original joint positions as the rig's heads.
+    result.asset = Asset.from_data(vertices=source.vertices, faces=source.faces,
+                                   sampled_vertices=batch["vertices"][0].detach().float().cpu().numpy(),
+                                   sampled_skin=result.skin_pred.detach().float().cpu().numpy(),
+                                   joints=joints, parents=parents, cls=source.cls, path=source.path)
+    return result, report
+
+
+def rig(root, weights_folder, read_path, arrays, seed, keep_skeleton, standard_names, torch, device, events,
+        stage=None, given=None):
     modelpath.use("skintokens")
     os.chdir(root)  # SkinTokens names Qwen3's config and its skeleton configs relative to its folder
     from torch import Tensor
@@ -152,7 +251,11 @@ def rig(root, weights_folder, read_path, arrays, seed, keep_skeleton, standard_n
         _adapt(torch, device, events)
     model, tokenizer, transform = _load_model(torch, weights_folder, events, device)
     has_skeleton = bool(arrays["has_skeleton"][()])
-    keeping = keep_skeleton and has_skeleton
+    keeping = given is not None or (keep_skeleton and has_skeleton)
+    if keeping:
+        bones = len(arrays["parents"])
+        if bones * (3 + model.tokens_per_skin) > GENERATE["max_length"]:
+            raise _token_limit(bones)
     info = {"skeleton": "made", "keep_skeleton": None}
     if keep_skeleton and not has_skeleton:
         info["keep_skeleton"] = "the file has no skeleton, so one was made"
@@ -161,13 +264,16 @@ def rig(root, weights_folder, read_path, arrays, seed, keep_skeleton, standard_n
         torch.cuda.reset_peak_memory_stats(device)
     events.progress("preparing")
     try:
-        batch = _fetch(read_path, arrays, True, model, tokenizer, transform, seed, torch, device)
+        batch = _fetch(read_path, arrays, stage != "skeleton", model, tokenizer, transform, seed, torch, device)
     except Exception as error:
+        failure = model_failure(error, "SkinTokens could not prepare the model file")
+        if failure.code != "rig_failed":
+            raise failure
         if keeping:
             raise EngineError("skeleton_not_kept", f"SkinTokens could not take the file's skeleton: "
-                              f"{type(error).__name__}: {error}"[:2000])
-        if not has_skeleton:
-            raise model_failure(error, "SkinTokens could not prepare the model file")
+                              f"{type(error).__name__}: {error}"[:2000], reason="changed")
+        if not has_skeleton or stage == "skeleton":
+            raise failure
         # The file's own skeleton, which isn't wanted, could not be tokenized. Start the job again
         # without it, seeded afresh, so the rig doesn't depend on the failed attempt.
         log(f"the file's skeleton was not usable ({type(error).__name__}: {error}); rigging without it")
@@ -182,75 +288,83 @@ def rig(root, weights_folder, read_path, arrays, seed, keep_skeleton, standard_n
     fingerprints = {"points": fingerprint.fp(batch["vertices"])}
 
     events.progress("generating")
-    file_names = None
-    if keeping:
-        if "skeleton_tokens" not in batch:
-            raise EngineError("skeleton_not_kept", "SkinTokens made no tokens from the file's skeleton")
-        mask = batch["skeleton_mask"][0] == 1
-        skeleton_tokens = batch["skeleton_tokens"][0][mask].cpu().numpy()
-        source = batch["model_input"][0].asset
-        file_names = list(source.joint_names)
-        file_joints = np.asarray(source.joints, dtype=np.float64)
-        file_parents = [None if p is None or p < 0 else int(p) for p in source.parents]
+    source = batch["model_input"][0].asset
+    read_to_model = source.read_to_model
+    skin = None
+    if stage == "skeleton":
         try:
-            result = model.predict_step(batch, skeleton_tokens=[skeleton_tokens], make_asset=True)["results"][0]
+            out, info["skeleton_tokens"] = _skeleton_only(model, tokenizer, batch)
         except Exception as error:
-            raise model_failure(error, "SkinTokens failed to skin the file's skeleton")
-        out = result.detokenize_output
-        out_joints = np.asarray(out.joints, dtype=np.float64)
-        out_parents = [None if p is None or p < 0 else int(p) for p in out.parents]
-        # keep the file's names only if the bones came back in the file's order (st_rig.py's check)
-        low, high = tokenizer.continuous_range
-        step = (high - low) / tokenizer.num_discrete
-        same_count = len(out_joints) == len(file_names)
-        worst = float(np.linalg.norm(out_joints - file_joints, axis=-1).max()) if same_count else None
-        kept = same_count and worst <= 1.5 * step and out_parents == file_parents
-        info["keep_check"] = dict(file_bones=len(file_names), bones=len(out_joints), worst_bone_distance=worst,
-                                  quantization_step=step, parents_equal=out_parents == file_parents)
-        if not kept:
-            raise EngineError("skeleton_not_kept", "the bones SkinTokens gave back are not the file's bones",
-                              keep_check=info["keep_check"])
-        info["skeleton"] = "kept"
+            raise model_failure(error, "SkinTokens failed to make the skeleton")
+        joints, parents, vertices = np.asarray(out.joints), _parents(out.parents), source.vertices
     else:
-        batch.pop("skeleton_tokens", None)
-        batch.pop("skeleton_mask", None)
-        try:
-            result = model.predict_step(batch, make_asset=True)["results"][0]
-        except Exception as error:
-            raise model_failure(error, "SkinTokens failed to rig the file")
+        if keeping:
+            result, info["keep_check"] = _skin_kept(model, tokenizer, batch, source)
+        else:
+            batch.pop("skeleton_tokens", None)
+            batch.pop("skeleton_mask", None)
+            try:
+                result = model.predict_step(batch, make_asset=True)["results"][0]
+            except Exception as error:
+                raise model_failure(error, "SkinTokens failed to rig the file")
+        if result.skin_pred is None or result.asset is None or result.asset.skin is None:
+            raise EngineError("rig_failed", "SkinTokens made a skeleton but no skin for it")
         out = result.detokenize_output
+        asset = result.asset
+        joints, parents, vertices, skin = asset.joints, _parents(asset.parents), asset.vertices, asset.skin
+        fingerprints["skin"] = fingerprint.fp(result.skin_pred)
     _synchronize(torch, device)
-    if result.skin_pred is None or result.asset is None or result.asset.skin is None:
-        raise EngineError("rig_failed", "SkinTokens made a skeleton but no skin for it")
 
-    asset = result.asset
-    parents = np.asarray(asset.parents).astype(np.int32)
-    bones = int(len(parents))
-    if file_names is not None:
-        final_names, names_source = file_names, "kept"
+    bones = len(parents)
+    joints_read = coordinates.to_read(joints, read_to_model)
+    if keeping:
+        info["skeleton"] = "kept"
+        final_names, names_source = list(source.joint_names), "kept"
+        joints = np.asarray(source.joints)
+        input_names = plainnpz.as_texts(arrays["joint_names"])
+        if given is not None:
+            # SkinTokens may arrange the source bones for its tokenizer. Put the skin
+            # and exact joints back in the same order as the supplied file.
+            if len(final_names) != len(input_names) or set(input_names) != set(final_names):
+                raise EngineError("skeleton_not_kept", "SkinTokens changed the supplied bones", reason="changed")
+            model_indices = {name: index for index, name in enumerate(final_names)}
+            order = np.array([model_indices[name] for name in input_names])
+            parent_ids = parents[order]
+            parents = np.where(parent_ids == -1, -1, np.argsort(order)[parent_ids]).astype(np.int32)
+            if not np.array_equal(parents, given["parents"]):
+                raise EngineError("skeleton_not_kept", "SkinTokens changed the supplied parents", reason="changed")
+            joints, skin, final_names = joints[order], skin[:, order], input_names
+            joints_read = given["joints"]
+        else:
+            input_indices = {name: index for index, name in enumerate(input_names)}
+            joints_read = arrays["matrix_local"][[input_indices[name] for name in final_names], :3, 3]
         info["standard_names"] = {"asked": bool(standard_names), "matched": False, "layout": None,
                                   "placement_warnings": [], "note": "the file's names were kept"}
     else:
-        standard, report = names.decide(parents.tolist(), asset.joints, standard_names)
+        standard, report = names.decide(parents.tolist(), joints, standard_names)
         info["standard_names"] = report
         if standard is not None:
             final_names, names_source = standard, "standard"
         else:
             final_names, names_source = [f"bone_{i}" for i in range(bones)], "numbered"
-    fingerprints.update(tokens=fingerprint.tokens_fp(out.tokens), joints=fingerprint.joints_fp(out.joints),
-                        skin=fingerprint.fp(result.skin_pred))
-    info.update(stage="final", bones=bones, names=names_source, fingerprints=fingerprints)
+    fingerprints.update(tokens=fingerprint.tokens_fp(out.tokens), joints=fingerprint.joints_fp(out.joints))
+    stage = stage or "final"
+    info.update(stage=stage, bones=bones, names=names_source, fingerprints=fingerprints)
 
+    local = np.repeat(np.eye(4, dtype=joints.dtype)[None], bones, axis=0)
+    local[:, :3, 3] = joints
     rig_arrays = {
-        "stage": plainnpz.text("final"),
+        "stage": plainnpz.text(stage),
         "skeleton": plainnpz.text(info["skeleton"]),
         "names_source": plainnpz.text(names_source),
         "names": plainnpz.texts(final_names),
         "parents": parents,
-        "joints": np.asarray(asset.joints),
-        # what transfer_rigging reads from the source asset, exactly as predict_step made it
-        "vertices": np.asarray(asset.vertices),
-        "matrix_local": np.asarray(asset.matrix_local),
-        "skin": np.asarray(asset.skin),
+        "joints": joints,
+        "vertices": vertices,
+        "joints_read": joints_read,
+        "vertices_read": coordinates.to_read(vertices, read_to_model),
+        "matrix_local": local,
     }
+    if skin is not None:
+        rig_arrays["skin"] = skin
     return rig_arrays, info

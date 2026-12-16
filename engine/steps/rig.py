@@ -8,7 +8,7 @@ import sys
 
 import numpy as np
 
-from .. import ENGINE_VERSION, devices, layout, plainnpz, seeding, weights, workspace
+from .. import ENGINE_VERSION, devices, layout, plainnpz, seeding, skeleton, weights, workspace
 from ..events import EngineError, log
 from . import torchenv
 
@@ -21,10 +21,13 @@ def run(args, events):
     model = args.model
     if model == "unirig" and args.stage is None:
         raise EngineError("bad_arguments", "UniRig needs --stage skeleton or --stage skin")
-    if model == "skintokens" and args.stage is not None:
-        raise EngineError("bad_arguments", "--stage is for UniRig only")
-    if model == "unirig" and args.keep_skeleton and args.stage != "skin":
-        raise EngineError("bad_arguments", "keeping the file's skeleton is UniRig's skin pass alone (--stage skin)")
+    if model == "skintokens" and args.stage == "skin":
+        raise EngineError("bad_arguments", "SkinTokens has no separate --stage skin")
+    if args.stage == "skeleton" and (args.keep_skeleton or args.skeleton is not None):
+        raise EngineError("bad_arguments", "--stage skeleton cannot be used with a skeleton to keep")
+    if args.skeleton is not None and (args.keep_skeleton or args.standard_names is True):
+        raise EngineError("bad_arguments", "--skeleton excludes --keep-skeleton and --standard-names on")
+    standard_names = args.standard_names if args.standard_names is not None else args.skeleton is None
     chosen = devices.choose(args.device, sys.platform, args.precision)
     devices.require_model(model, chosen.kind, sys.platform)
     if args.memory is not None and sys.platform != "darwin":
@@ -45,6 +48,9 @@ def run(args, events):
     output = workspace.output_file(args.output, work, (".npz",), "rig file")
     arrays = plainnpz.load(read_path, "read file")
     layout.check_read(arrays, model)
+    given = skeleton.load(args.skeleton, work) if args.skeleton is not None else None
+    if given is not None:
+        arrays = skeleton.inject(arrays, given, model)
     root = workspace.check_code(model)
     weights_folder = weights.folder(model, args.weights)
 
@@ -63,12 +69,12 @@ def run(args, events):
         from ..skintokens import rig as impl
 
         rig_arrays, info = impl.rig(root, weights_folder, read_path, arrays, seed, args.keep_skeleton,
-                                    args.standard_names, torch, device, events)
+                                    standard_names, torch, device, events, stage=args.stage, given=given)
     else:
         from ..unirig import rig as impl
 
         rig_arrays, info = impl.rig(root, weights_folder, read_path, arrays, seed, args.stage, args.keep_skeleton,
-                                    args.standard_names, torch, device, work, events)
+                                    standard_names, torch, device, work, events, given=given)
 
     rig_arrays.update(
         format=plainnpz.text(layout.RIG_FORMAT),
@@ -76,9 +82,11 @@ def run(args, events):
         engine_version=plainnpz.text(ENGINE_VERSION),
         seed=np.int64(seed),
     )
+    layout.check_rig(rig_arrays)
     events.progress("saving")
     plainnpz.save(output, rig_arrays)
-    layout.check_rig(plainnpz.load(output, "rig file"))
+    if given is not None:
+        info["given"] = True
     if chosen.kind == "cuda":
         info["memory"] = dict(card, needs_free_bytes=weights.NEEDS_FREE_BYTES[model],
                               peak_allocated_bytes=int(torch.cuda.max_memory_allocated(device)),

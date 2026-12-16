@@ -2,7 +2,7 @@
 
 A read file (`rig-engine/read/1`) holds what Blender read from the model file, in exactly the form
 the chosen model's own loader produced it, so the rig step sees the same arrays upstream code would
-have seen. A rig file (`rig-engine/rig/1`) holds the made rig and exactly what the write step needs to
+have seen. A rig file (`rig-engine/rig/2`) holds the made rig and exactly what the write step needs to
 run the model's own export.
 """
 import numpy as np
@@ -10,7 +10,7 @@ import numpy as np
 from .events import EngineError
 
 READ_FORMAT = "rig-engine/read/1"
-RIG_FORMAT = "rig-engine/rig/1"
+RIG_FORMAT = "rig-engine/rig/2"
 
 # kind letters: f float, i signed int, u unsigned, b bool, U text. (key, kinds, ndim, required)
 _READ_COMMON = [
@@ -36,6 +36,7 @@ _RIG_COMMON = [
     ("stage", "U", 0, True), ("seed", "iu", 0, True), ("skeleton", "U", 0, True),
     ("names_source", "U", 0, True), ("names", "U", 1, True), ("parents", "iu", 1, True),
     ("joints", "f", 2, True), ("vertices", "f", 2, True), ("skin", "f", 2, False),
+    ("joints_read", "f", 2, True), ("vertices_read", "f", 2, True),
 ]
 _RIG_SKINTOKENS = [("matrix_local", "f", 3, True)]
 _RIG_UNIRIG = [("faces", "iu", 2, True), ("tails", "f", 2, False), ("export_options", "U", 0, True)]
@@ -98,7 +99,7 @@ def check_rig(arrays):
         raise EngineError("bad_input", f"the {what} names an unknown model {model!r}")
     _check_fields(arrays, _RIG_SKINTOKENS if model == "skintokens" else _RIG_UNIRIG, what)
     stage = _text(arrays, "stage")
-    if stage not in STAGES or (stage == "skeleton" and model != "unirig"):
+    if stage not in STAGES:
         raise EngineError("bad_input", f"the {what} has an unknown stage {stage!r}")
     if _text(arrays, "skeleton") not in SKELETON or _text(arrays, "names_source") not in NAMES_SOURCES:
         raise EngineError("bad_input", f"the {what} has unknown skeleton or names_source values")
@@ -113,11 +114,17 @@ def check_rig(arrays):
     vertices = arrays["vertices"]
     if vertices.ndim != 2 or vertices.shape[1] != 3 or len(vertices) == 0:
         raise EngineError("bad_input", f"the {what} has no vertices")
+    for key, shape in (("vertices", vertices.shape), ("vertices_read", vertices.shape),
+                       ("joints", joints.shape), ("joints_read", joints.shape)):
+        if arrays[key].shape != shape or not np.isfinite(arrays[key]).all():
+            raise EngineError("bad_input", f"the {what} needs finite {key} with shape {shape}")
     if stage == "final":
         if "skin" not in arrays or arrays["skin"].shape != (len(vertices), bones):
             raise EngineError("bad_input", f"the {what} needs skin weights of {len(vertices)} by {bones}")
         if not np.isfinite(arrays["skin"]).all():
             raise EngineError("bad_input", f"the {what} has skin weights that are not numbers")
+    elif "skin" in arrays:
+        raise EngineError("bad_input", f"the {what} has skin in the skeleton stage")
     if model == "skintokens" and arrays["matrix_local"].shape != (bones, 4, 4):
         raise EngineError("bad_input", f"the {what} has a matrix_local of the wrong shape")
     if model == "unirig":

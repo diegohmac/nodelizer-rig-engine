@@ -63,23 +63,22 @@ def windows_environment():
     return env
 
 
-_VALIDATOR = []
+_VALIDATOR = {}
 
 
-def schema_errors(event):
+def schema_errors(event, *, engine=None):
     """The engine's own protocol.schema.json, checked with the jsonschema package in the kit's Python."""
-    if not _VALIDATOR:
+    folder = engine if engine is not None else ENGINE
+    if folder not in _VALIDATOR:
         try:
             from jsonschema import Draft202012Validator
 
-            schema = json.loads((ENGINE / "protocol.schema.json").read_text(encoding="utf-8"))
-            _VALIDATOR.append(Draft202012Validator(schema))
+            schema = json.loads((folder / "protocol.schema.json").read_text(encoding="utf-8"))
+            _VALIDATOR[folder] = Draft202012Validator(schema)
         except Exception as error:
-            _VALIDATOR.append(None)
-            print(f"  (no schema check: {error})", flush=True)
-    if _VALIDATOR[0] is None:
-        return []
-    return [e.message[:200] for e in _VALIDATOR[0].iter_errors(event)]
+            _VALIDATOR[folder] = f"could not check the protocol schema: {error}"
+    validator = _VALIDATOR[folder]
+    return [validator] if isinstance(validator, str) else [e.message[:200] for e in validator.iter_errors(event)]
 
 
 def sha256(path):
@@ -90,9 +89,9 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def smi(query):
+def smi(query, index=0):
     try:
-        done = subprocess.run(["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits", "--id=0"],
+        done = subprocess.run(["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits", f"--id={index}"],
                               capture_output=True, text=True, timeout=10)
         return done.stdout.strip().splitlines()[0]
     except Exception:
@@ -102,22 +101,23 @@ def smi(query):
 class CardWatch:
     """The whole card's memory, sampled twice a second while a step runs (as the kit's run_native.py)."""
 
-    def __init__(self):
-        self.before = self._used()
+    def __init__(self, index=0):
+        self.index = index
+        self.before = self._used(index)
         self.peak = self.before
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
     @staticmethod
-    def _used():
+    def _used(index=0):
         try:
-            return float(smi("memory.used"))
+            return float(smi("memory.used", index))
         except (TypeError, ValueError):
             return None
 
     def _loop(self):
         while not self._stop.wait(0.5):
-            used = self._used()
+            used = self._used(self.index)
             if used is not None and (self.peak is None or used > self.peak):
                 self.peak = used
 
@@ -151,9 +151,10 @@ BLENDER = {"bpy", "_bpy", "bpy_extras", "mathutils", "bmesh"}
 TORCH = {"torch", "lightning", "transformers", "spconv", "torch_scatter", "torch_cluster", "triton"}
 
 
-def launch(args, reads, writes, sandbox):
-    engine_command = [str(PYTHON), "-I", "-B", "-u", "-X", "utf8", "-X", "importtime",
-                      str(ENGINE / "rigengine.py"), *map(str, args)]
+def launch(args, reads, writes, sandbox, *, package=None, container=None):
+    python = package / "python" / "tools" / "python.exe" if package else PYTHON
+    entry = (package / "engine" if package else ENGINE) / "rigengine.py"
+    engine_command = [str(python), "-I", "-B", "-u", "-X", "utf8", "-X", "importtime", str(entry), *map(str, args)]
     if not sandbox:
         return engine_command
     grants = []
@@ -161,18 +162,20 @@ def launch(args, reads, writes, sandbox):
         grants += ["--read", str(folder)]
     for folder in writes:
         grants += ["--write", str(folder)]
-    return [str(LAUNCHER), *grants, "--", *engine_command]
+    profile = ["--container", container] if container else []
+    return [str(LAUNCHER), *profile, *grants, "--", *engine_command]
 
 
-def run_step(label, args, reads, writes, logs, sandbox, on_line=None):
+def run_step(label, args, reads, writes, logs, sandbox, on_line=None, *, package=None, container=None, card_index=0,
+             announce=True):
     """One engine step. Returns a record for the report. stdout is read line by line as it comes, to time
     the launch (start to the `starting` line, which includes the launcher granting the folders) and the
     longest silence between lines (the heartbeat promises at most 5 seconds)."""
-    command = launch(args, reads, writes, sandbox)
+    command = launch(args, reads, writes, sandbox, package=package, container=container)
     logs.mkdir(parents=True, exist_ok=True)
-    started = time.monotonic()
     lines, errors = [], []
-    with CardWatch() as watch:
+    with CardWatch(card_index) as watch:
+        started = time.monotonic()
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    env=windows_environment(), cwd=str(writes[0]) if writes else None)
         timer = threading.Timer(STEP_TIMEOUT, process.kill)
@@ -191,7 +194,7 @@ def run_step(label, args, reads, writes, logs, sandbox, on_line=None):
         reader.join(timeout=60)
         if not timer.is_alive() and time.monotonic() - started >= STEP_TIMEOUT:
             code = "timed out"
-    seconds = round(time.monotonic() - started, 1)
+        seconds = round(time.monotonic() - started, 1)
     stdout = "\n".join(text for _, text in lines) + "\n"
     stderr = (errors[0] if errors else b"").decode("utf-8", "replace")
     imported = imported_top_level(stderr)
@@ -209,8 +212,12 @@ def run_step(label, args, reads, writes, logs, sandbox, on_line=None):
         except ValueError:
             not_json.append(line[:300])
             continue
+        if not isinstance(event, dict):
+            invalid.append("expected a JSON object")
+            continue
         events.append(event)
-        invalid += [f"{event.get('type')}/{event.get('stage', event.get('code', ''))}: {e}" for e in schema_errors(event)]
+        invalid += [f"{event.get('type')}/{event.get('stage', event.get('code', ''))}: {e}"
+                    for e in schema_errors(event, engine=package / "engine" if package else None)]
     times = [when for when, line in lines if line.strip()]
     gaps = [b - a for a, b in zip(times, times[1:])]
     last = events[-1] if events else {}
@@ -222,6 +229,7 @@ def run_step(label, args, reads, writes, logs, sandbox, on_line=None):
         "launch_seconds": round(times[0], 2) if times else None,
         "first_line_is_starting": bool(events) and events[0].get("stage") == "starting",
         "longest_silence_seconds": round(max(gaps), 2) if gaps else None,
+        "card_index": card_index, "card_before_mib": watch.before, "card_peak_mib": watch.peak,
         "card_extra_gb": watch.extra_gb(), "stdout_lines_not_json": not_json, "schema_problems": invalid[:20],
         "forbidden_imported": forbidden, "forbidden_reported": last.get("forbidden_modules_loaded"),
         "last": last, "card_line": next((e for e in events if e.get("stage") == "card" and not e.get("heartbeat")),
@@ -229,8 +237,9 @@ def run_step(label, args, reads, writes, logs, sandbox, on_line=None):
     }
     if not record["ok"]:
         record["error"] = last.get("code") or f"exit {record['exit']} with no error line; see the logs"
-    flag = "ok" if record["ok"] else f"FAILED ({record['error']})"
-    print(f"    {label:28s} {flag:24s} {seconds:7.1f} s  (launch {record['launch_seconds']} s)", flush=True)
+    if announce:
+        flag = "ok" if record["ok"] else f"FAILED ({record['error']})"
+        print(f"    {label:28s} {flag:24s} {seconds:7.1f} s  (launch {record['launch_seconds']} s)", flush=True)
     return record
 
 
@@ -578,6 +587,10 @@ def main():
         if not needed.exists():
             raise SystemExit(f"STOP. {needed} is missing. See engine-kit\\README.md.")
     expected = json.loads((HERE / "expected.json").read_text(encoding="utf-8"))
+    engine = json.loads(ENGINE_JSON.read_text(encoding="utf-8"))
+    if engine.get("protocol") != expected["protocol"]:
+        raise SystemExit(f"STOP. ENGINE.json uses protocol {engine.get('protocol')!r}; "
+                         f"this kit expects {expected['protocol']} (engine {expected['engine_version']}).")
     state = OUT / "cases.json"
     cases = json.loads(state.read_text(encoding="utf-8")) if state.exists() else []
     if args.kill_test:
@@ -608,7 +621,7 @@ def main():
     except Exception as error:
         sac = f"could not read: {error}"
     report = {"card": f"{smi('name')} with {smi('memory.total')} MB", "driver": smi("driver_version"),
-              "smart_app_control": sac, "engine": json.loads(ENGINE_JSON.read_text(encoding="utf-8")),
+              "smart_app_control": sac, "engine": engine,
               "python_longest_path": longest_relative(ROOT / "python") if (ROOT / "python").is_dir() else None,
               "probes": probe, "kill_test": json.loads((OUT / "kill_test.json").read_text(encoding="utf-8"))
               if (OUT / "kill_test.json").exists() else None,

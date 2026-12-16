@@ -1,7 +1,7 @@
 # The native Mac test, run by test-mac.sh with the Mac root's own Python (-I). It starts every engine
 # step inside sandbox-exec with mac/rig-engine.sb, as the app will, and checks the lines it prints.
 # Needs a built Mac root (build/mac/build_mac.py) and SkinTokens' weights folder.
-#   python -I native.py --root R --weights W --input FILE --scratch S [--twice] [--report FILE]
+#   python -I native.py --root R --weights W --input FILE --tail-input FBX --scratch S [--twice] [--report FILE]
 # --report writes a JSON report for the release tooling (REPORT_SHAPE below says what is in it).
 import argparse
 import hashlib
@@ -128,6 +128,7 @@ def step(folders, *args):
 def well_formed(name, lines):
     check(all(line.get("type") in ("progress", "result", "error") for line in lines), f"{name}: every line is JSON")
     check(bool(lines) and lines[0].get("stage") == "starting", f"{name}: the first line is starting")
+    check(bool(lines) and all(line.get("protocol") == 2 for line in lines), f"{name}: every line uses protocol 2")
 
 
 def snippet(folders, code, metal=False):
@@ -176,6 +177,7 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--tail-input", type=Path, required=True)
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--twice", action="store_true",
                         help="rig again in the other memory mode and compare the fingerprints")
@@ -219,6 +221,8 @@ def run(args, report):
 
     heading("the root")
     manifest = json.loads((root / "ENGINE.json").read_text())
+    check((manifest.get("protocol"), manifest.get("engine_version")) == (2, "0.3.0"),
+          "ENGINE.json says protocol 2 and engine 0.3.0")
     check(manifest.get("platform") == "darwin-arm64", "ENGINE.json says darwin-arm64")
     check(manifest.get("models") == ["skintokens"], "ENGINE.json lists SkinTokens alone")
     check(manifest.get("python") == "python/bin/python3.11", "ENGINE.json names the Mac Python")
@@ -309,10 +313,90 @@ def run(args, report):
     well_formed("write", lines)
     check(code == 0 and lines[-1].get("bytes", 0) > 0, f"write ({seconds:.1f} s)")
     report["cases"].append(case("write", lines, code, seconds, source.name))
+
+    check_given_skeleton(folders, source, report)
+    check_tail_skeleton(folders, args.tail_input.resolve(), report)
     left = sorted(p.name for p in work.iterdir())
     check(not [name for name in left if name.startswith(".")], f"no step folders left in work ({left})")
     if not failures:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def check_given_skeleton(folders, source, report):
+    _, weights, _, work, cache = folders
+    heading("make only the skeleton, move one joint, then skin " + source.name)
+    skeleton_path = work / "skeleton.rig.npz"
+    given = work / "edited.json"
+    skinned = work / "edited.rig.npz"
+    rig_args = ("--model", "skintokens", "--work", work, "--weights", weights, "--cache", cache, "--seed", "12345")
+    code, lines, seconds = step(folders, "rig", "--input", work / "a.read.npz", "--output", skeleton_path,
+                                "--stage", "skeleton", *rig_args)
+    well_formed("rig --stage skeleton", lines)
+    result = lines[-1] if lines else {}
+    ready = code == 0 and result.get("stage") == "skeleton" and result.get("skeleton_tokens", 0) > 0
+    check(ready and "skin" not in result.get("fingerprints", {}),
+          f"rig --stage skeleton ({seconds:.1f} s; {result.get('message', '')})")
+    report["cases"].append(case("rig", lines, code, seconds, source.name))
+    if not ready:
+        return
+    code, said = snippet(folders, f"""
+import json
+import numpy as np
+with np.load({str(skeleton_path)!r}, allow_pickle=False) as data:
+    assert str(data["format"]) == "rig-engine/rig/2" and "skin" not in data
+    names, parents, joints = (data[key].copy() for key in ("names", "parents", "joints_read"))
+    size = np.ptp(data["vertices_read"], axis=0).max()
+index = names.tolist().index("mixamorig:LeftForeArm") if "mixamorig:LeftForeArm" in names else len(joints) - 1
+joints[index] += np.array([0, 0.013, -0.021]) * size
+with open({str(given)!r}, "w", encoding="utf-8") as file:
+    json.dump(dict(format="rig-engine/skeleton/1", names=names.tolist(), parents=parents.tolist(),
+                   joints=joints.tolist(), tails=(joints + [0, 0, 0.02 * size]).tolist()), file)
+print(names[index])
+""")
+    check(code == 0 and given.is_file(), f"wrote the supplied skeleton after moving {said}")
+    if code != 0:
+        return
+    code, lines, seconds = step(folders, "rig", "--input", work / "a.read.npz", "--output", skinned,
+                                "--skeleton", given, *rig_args)
+    well_formed("rig --skeleton", lines)
+    result = lines[-1] if lines else {}
+    ready = code == 0 and result.get("given") is True and result.get("skeleton") == result.get("names") == "kept"
+    check(ready, f"rig --skeleton kept the given skeleton ({seconds:.1f} s; {result.get('message', '')})")
+    report["cases"].append(case("rig", lines, code, seconds, source.name))
+    if ready:
+        code, said = snippet(folders, f"""
+import json
+import numpy as np
+with open({str(given)!r}, encoding="utf-8") as file:
+    want = json.load(file)
+with np.load({str(skinned)!r}, allow_pickle=False) as got:
+    assert got["names"].tolist() == want["names"] and got["parents"].tolist() == want["parents"]
+    assert got["skin"].shape == (len(got["vertices_read"]), len(want["parents"]))
+    size = np.ptp(got["vertices_read"], axis=0).max()
+    print(np.max(np.abs(got["joints_read"] - want["joints"])) / size)
+""")
+        check(code == 0 and float(said) <= 1e-5, f"joints within 1e-5 of the model's size ({said})")
+
+
+def check_tail_skeleton(folders, tail, report):
+    root, weights, _, work, cache = folders
+    heading("keep the 58 bones of " + tail.name)
+    tail_read, tail_rig = work / "tail.read.npz", work / "tail.rig.npz"
+    code, lines, seconds = step((root, weights, tail.parent, work, cache), "read", "--model", "skintokens",
+                                "--input", tail, "--output", tail_read, "--work", work)
+    well_formed("read tail", lines)
+    check(code == 0 and lines[-1].get("bone_count") == 58, f"read all 58 bones ({seconds:.1f} s)")
+    report["cases"].append(case("read", lines, code, seconds, tail.name))
+    if code != 0:
+        return
+    code, lines, seconds = step(folders, "rig", "--input", tail_read, "--output", tail_rig, "--keep-skeleton",
+                                "--model", "skintokens", "--work", work, "--weights", weights, "--cache", cache,
+                                "--seed", "12345")
+    well_formed("rig --keep-skeleton", lines)
+    result = lines[-1]
+    check(code == 0 and result.get("bones") == 58 and result.get("skeleton") == result.get("names") == "kept",
+          f"rig kept all 58 bones ({seconds:.1f} s; {result.get('message', '')})")
+    report["cases"].append(case("rig", lines, code, seconds, tail.name))
 
 
 def case(step_name, lines, code, seconds, character):

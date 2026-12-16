@@ -10,7 +10,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 ENGINE_FILES = ["rigengine.py", "engine", "standin", "build", "LICENSE", "README.md", "PROTOCOL.md", "PATCHES.md",
                 "THIRD_PARTY.md", "protocol.schema.json"]
-KIT_FILES = {"README.md": "README.md", "run_engine_kit.py": "run_engine_kit.py", "expected.json": "expected.json"}
+KIT_FILES = ["README.md", "run_engine_kit.py", "run_editor_kit.py", "expected.json"]
 ALLOWED_SUFFIXES = {".py", ".md", ".json", ""}
 LIMIT = 1024 * 1024  # the overlay is small; anything bigger means something slipped in
 
@@ -25,8 +25,8 @@ def files():
             if item.relative_to(REPO).parts[:2] == ("build", "mac"):  # the Mac root's build, not for Windows
                 continue
             yield item, "rig-engine/" + item.relative_to(REPO).as_posix()
-    for source, target in KIT_FILES.items():
-        yield REPO / "windows-kit" / source, "engine-kit/" + target
+    for name in KIT_FILES:
+        yield REPO / "windows-kit" / name, "engine-kit/" + name
 
 
 def main():

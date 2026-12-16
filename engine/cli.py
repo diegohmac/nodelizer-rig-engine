@@ -3,7 +3,7 @@
     rigengine.py probe [--light] [--work W] [--weights MODEL=FOLDER ...] [--verify-weights]
     rigengine.py read  --model M --input FILE --output W/x.read.npz --work W
     rigengine.py rig   --model M --input W/x.read.npz --output W/x.rig.npz --work W --weights F --seed N
-                       [--keep-skeleton] [--standard-names on|off] [--stage skeleton|skin] [--cache C]
+                       [--keep-skeleton | --skeleton FILE] [--standard-names on|off] [--stage skeleton|skin] [--cache C]
                        [--device N]
     rigengine.py write --rig W/x.rig.npz [--input FILE] --output W/x.glb --work W
 
@@ -63,8 +63,9 @@ def build_parser():
     rig.add_argument("--work", required=True)
     rig.add_argument("--seed", required=True, type=int)
     rig.add_argument("--keep-skeleton", action="store_true", help="skin the file's own skeleton")
-    rig.add_argument("--standard-names", type=_on_off, default=True, metavar="on|off")
-    rig.add_argument("--stage", choices=("skeleton", "skin"), help="UniRig only: which of its two passes")
+    rig.add_argument("--skeleton", help="skin the skeleton in this JSON file inside the work folder")
+    rig.add_argument("--standard-names", type=_on_off, metavar="on|off")
+    rig.add_argument("--stage", choices=("skeleton", "skin"), help="skeleton alone, or UniRig's skin pass")
     rig.add_argument("--weights", required=True, help="this model's weights folder")
     rig.add_argument("--cache", help="a folder kept between runs for CUDA's compiled kernels")
     rig.add_argument("--device", help="cuda, cuda:N or N (an NVIDIA card, numbered as nvidia-smi numbers "

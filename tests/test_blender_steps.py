@@ -151,6 +151,35 @@ def test_write_is_repeatable(engine, inputs, native, work):
     np.testing.assert_array_equal(a.weights, b.weights)
 
 
+def test_write_skintokens_keeps_exact_edited_joint(engine, inputs, native, work):
+    source = inputs / "mine_rodin.glb"
+    _, target = read(engine, work, "skintokens", source, "original")
+    _, prior = read(engine, work, "skintokens", native / ST_RODIN, "prior")
+    rig = rigfiles.skintokens_rig_onto(target, prior, skeleton="kept", names_source="kept")
+    index = 5
+    height = np.ptp(rig["vertices"], axis=0).max()
+    edited = rig["joints"][index] + np.array([0.00123, -0.01371, 0.02137]) * height
+    rig["joints"][index] = rig["matrix_local"][index, :3, 3] = rig["joints_read"][index] = edited
+    run, out = write(engine, work, rig, source, "edited")
+    assert run.result["skeleton"] == "kept"
+    got = GlbRig(out)
+    np.testing.assert_allclose(got.joints[got.names.index(rig["names"][index])], edited[[0, 2, 1]] * [1, 1, -1],
+                               atol=1e-5 * height, rtol=0)
+
+
+def test_write_refuses_skintokens_skeleton_stage(engine, work):
+    rig = rigfiles.skintokens_rig_from_read({
+        "vertices": np.eye(3), "matrix_local": np.repeat(np.eye(4)[None], 2, axis=0),
+        "parents": np.array([-1, 0]), "joint_names": np.array(["root", "tip"]), "skin": np.ones((3, 2)) / 2,
+    })
+    rig["stage"] = np.array("skeleton")
+    del rig["skin"]
+    run, out = write(engine, work, rig, None, "skeleton", suffix=".fbx")
+    assert run.code == 1 and run.last["code"] == "bad_input"
+    assert "no skin to write" in run.last["message"]
+    assert not out.exists()
+
+
 def test_write_standard_names(engine, inputs, final, work):
     """A skeleton that matched the Mixamo layout (Docker round, work-B: mine_rodin seed 12345) is written
     with the Mixamo names."""

@@ -25,6 +25,8 @@ def _common(model, stage, names, parents, joints, vertices, skin, seed, skeleton
         "parents": np.asarray(parents, dtype=np.int32),
         "joints": np.asarray(joints),
         "vertices": np.asarray(vertices),
+        "joints_read": np.asarray(joints),
+        "vertices_read": np.asarray(vertices),
     }
     if skin is not None:
         arrays["skin"] = np.asarray(skin)
@@ -54,6 +56,7 @@ def skintokens_rig_onto(target, rigged, **kwargs):
     arrays = skintokens_rig_from_read(rigged, **kwargs)
     _, nearest = cKDTree(np.asarray(rigged["vertices"])).query(np.asarray(target["vertices"]))
     arrays["vertices"] = np.asarray(target["vertices"])
+    arrays["vertices_read"] = arrays["vertices"]
     arrays["skin"] = np.asarray(rigged["skin"])[nearest]
     return arrays
 

@@ -15,7 +15,7 @@ import shutil
 
 import numpy as np
 
-from .. import fingerprint, modelpath, names, plainnpz, workspace
+from .. import coordinates, fingerprint, modelpath, names, plainnpz, workspace
 from ..events import EngineError, log, model_failure, weights_failure
 from . import capture
 
@@ -51,11 +51,13 @@ def _make_stash():
     return Stash()
 
 
-def _prepare_input(read_path, arrays, stage, scratch):
+def _prepare_input(read_path, arrays, stage, scratch, *, given=False):
     folder = scratch / "input"
     folder.mkdir()
     target = folder / "raw_data.npz"
-    if stage == "skeleton" and bool(arrays["has_skeleton"][()]):
+    if given:
+        plainnpz.save(target, arrays)
+    elif stage == "skeleton" and bool(arrays["has_skeleton"][()]):
         # The skeleton pass never uses a skeleton the file has; leave it out so a strange one cannot
         # stop the pass (the mesh, and so the sampled points, are the same either way).
         plainnpz.save(target, {k: v for k, v in arrays.items() if k not in SKELETON_FIELDS})
@@ -64,17 +66,67 @@ def _prepare_input(read_path, arrays, stage, scratch):
     return folder
 
 
+def _kept_failure(message, reason="changed", **check):
+    return EngineError("skeleton_not_kept", message, reason=reason, keep_check=check)
+
+
+def _skin_arrays(rig_arrays, arrays, preprocessing, keeping):
+    file_bones = int(arrays["armature_bone_count"][()])
+    bones = len(rig_arrays["joints"])
+    names_equal = np.array_equal(rig_arrays["names"], arrays["names"])
+    report = dict(file_bones=file_bones, bones=bones, names_equal=names_equal)
+    order = preprocessing.order
+    valid_order = order is not None and np.array_equal(np.sort(order), np.arange(len(arrays["names"])))
+    parents = rig_arrays["parents"]
+    tails, skin = rig_arrays.get("tails"), rig_arrays.get("skin")
+    if not valid_order or not names_equal or bones != len(order) or len(parents) != bones \
+            or tails is None or tails.shape != (bones, 3) or skin is None or skin.shape[1:] != (bones,) \
+            or (parents < -1).any() or (parents >= bones).any() or (keeping and bones != file_bones):
+        if keeping:
+            raise _kept_failure("UniRig did not give back every bone of the file's skeleton", **report)
+        raise EngineError("rig_failed", "UniRig made skin for a different set of bones")
+    capture.restore_order(rig_arrays, order)
+    if keeping:
+        parents_equal = np.array_equal(rig_arrays["parents"], arrays["parents"])
+        report["parents_equal"] = parents_equal
+        if not parents_equal:
+            raise _kept_failure("UniRig changed the file's parents", **report)
+        exact = coordinates.transform(arrays["joints"], preprocessing.read_to_model)
+        worst = float(np.linalg.norm(rig_arrays["joints"] - exact, axis=1).max())
+        report["worst_bone_distance"] = worst if np.isfinite(worst) else None
+        if not np.isfinite(worst) or worst > 1e-6:
+            raise _kept_failure("UniRig moved a joint of the file's skeleton", reason="moved", **report)
+        rig_arrays["joints"] = exact
+        rig_arrays["joints_read"] = arrays["joints"]
+    return report
+
+
+def _read_frame(rig_arrays, preprocessing):
+    rig_arrays["vertices_read"] = coordinates.to_read(rig_arrays["vertices"], preprocessing.read_to_model)
+    if "joints_read" not in rig_arrays:
+        rig_arrays["joints_read"] = coordinates.to_read(rig_arrays["joints"], preprocessing.read_to_model)
+
+
 def rig(root, weights_folder, read_path, arrays, seed, stage, keep_skeleton, standard_names, torch, device, work,
-        events):
+        events, given=None):
     modelpath.use("unirig")
     os.chdir(root)  # UniRig reads its configs and OPT's config relative to its folder
     has_skeleton = bool(arrays["has_skeleton"][()])
     if stage == "skin" and not has_skeleton:
         raise EngineError("bad_input", "UniRig's skin pass needs a read file with a skeleton")
+    keeping = keep_skeleton or given is not None
+    if keeping:
+        file_bones = int(arrays["armature_bone_count"][()])
+        parents = arrays["parents"]
+        if len(parents) != file_bones or not len(parents) or parents[0] != -1 \
+                or (parents[1:] < 0).any() or (parents[1:] >= np.arange(1, len(parents))).any():
+            raise _kept_failure("UniRig needs a single root and every parent before its child", file_bones=file_bones)
 
     import lightning as L
     from box import Box
 
+    from src.data.asset import Asset
+    from src.data.augment import AugmentAffine
     from src.data.datapath import Datapath
     from src.data.dataset import DatasetConfig, UniRigDatasetModule
     from src.data.exporter import Exporter
@@ -91,7 +143,7 @@ def rig(root, weights_folder, read_path, arrays, seed, stage, keep_skeleton, sta
         torch.set_float32_matmul_precision("high")
         L.seed_everything(seed, workers=True)
         task = _load_yaml(TASKS[stage])
-        input_folder = _prepare_input(read_path, arrays, stage, scratch)
+        input_folder = _prepare_input(read_path, arrays, stage, scratch, given=given is not None)
         datapath = Datapath(files=[str(input_folder)], cls=None)
 
         data_config = _load_yaml(os.path.join("configs/data", task.components.data))
@@ -159,7 +211,7 @@ def rig(root, weights_folder, read_path, arrays, seed, stage, keep_skeleton, sta
                             **trainer_config)
 
         recorder = capture.Recorder()
-        Exporter._export_fbx = lambda self, *args, **kwargs: recorder(self, *args, **kwargs)
+        preprocessing = capture.Preprocessing()
         # ARSystem.predict_step prints any error and returns nothing; keep the error to report it
         failures = []
         if hasattr(system, "_predict_step"):
@@ -175,11 +227,16 @@ def rig(root, weights_folder, read_path, arrays, seed, stage, keep_skeleton, sta
             system._predict_step = keeping_errors
         torch.cuda.reset_peak_memory_stats(device)
         events.progress("generating" if stage == "skeleton" else "skinning")
+        export = Exporter._export_fbx
+        Exporter._export_fbx = lambda self, *args, **kwargs: recorder(self, *args, **kwargs)
         try:
-            trainer.predict(system, datamodule=data, ckpt_path=None, return_predictions=False)
+            with preprocessing.record(Asset, AugmentAffine):
+                trainer.predict(system, datamodule=data, ckpt_path=None, return_predictions=False)
             torch.cuda.synchronize()
         except Exception as error:
             raise model_failure(error, f"UniRig's {stage} pass failed")
+        finally:
+            Exporter._export_fbx = export
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -209,26 +266,23 @@ def rig(root, weights_folder, read_path, arrays, seed, stage, keep_skeleton, sta
     if stage == "skeleton":
         names_source, skeleton = "model", "made"
         info["names"] = names_source
-    elif keep_skeleton:
-        file_names = plainnpz.as_texts(arrays["names"])
-        file_bones = int(arrays["armature_bone_count"][()])
-        kept = call["names"] == file_names and bones == file_bones
-        info["keep_check"] = dict(file_bones=file_bones, bones=bones, names_equal=call["names"] == file_names)
-        if not kept:
-            raise EngineError("skeleton_not_kept", "UniRig did not give back every bone of the file's skeleton",
-                              keep_check=info["keep_check"])
-        names_source, skeleton = "kept", "kept"
-        info["standard_names"] = {"asked": bool(standard_names), "matched": False, "layout": None,
-                                  "placement_warnings": [], "note": "the file's names were kept"}
     else:
-        skeleton = "made"
-        standard, report = names.decide(rig_arrays["parents"].tolist(), call["joints"], standard_names)
-        info["standard_names"] = report
-        if standard is not None:
-            rig_arrays["names"] = plainnpz.texts(standard)
-            names_source = "standard"
+        report = _skin_arrays(rig_arrays, arrays, preprocessing, keeping)
+        if keeping:
+            info["keep_check"] = report
+            names_source, skeleton = "kept", "kept"
+            info["standard_names"] = {"asked": bool(standard_names), "matched": False, "layout": None,
+                                      "placement_warnings": [], "note": "the file's names were kept"}
         else:
-            names_source = "numbered"
+            skeleton = "made"
+            standard, report = names.decide(rig_arrays["parents"].tolist(), rig_arrays["joints"], standard_names)
+            info["standard_names"] = report
+            if standard is not None:
+                rig_arrays["names"] = plainnpz.texts(standard)
+                names_source = "standard"
+            else:
+                names_source = "numbered"
+    _read_frame(rig_arrays, preprocessing)
     info.update(skeleton=skeleton, names=names_source)
     log("export arguments: " + json.dumps(plainnpz.as_json(rig_arrays["export_options"])))
     rig_arrays.update(
