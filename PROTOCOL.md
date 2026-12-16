@@ -37,7 +37,7 @@ On a Mac the same, with `python/bin/python3.11` and forward slashes. Paths relat
 - **stdout** carries JSON lines and nothing else, one object per line, ASCII only. Every line has `type` (`progress`, `result` or `error`), `step`, `protocol` (2) and `seconds` since the step began. Anything a library prints, Blender's C code included, goes to stderr.
 - **The first line** of every step is a `progress` line with `stage: "starting"`, `pid` and `engine_version`, sent before anything heavy loads. No `starting` line means the process could not start (the launcher's exit code says why); a `starting` line and then nothing means it crashed.
 - **The last line** is one `result` or one `error`. Nothing follows it.
-- **Heartbeat.** While a stage runs, a `progress` line repeating the current `stage` with `heartbeat: true` is sent whenever nothing was sent for 2 seconds, so there is a line at least every 5 seconds. It comes from a thread and each line is written whole under a lock, so lines never mix. It needs Python's lock, so a single library call that holds that lock for long could delay it; the Windows kit reports the longest silence per step.
+- **Heartbeat.** While a stage runs, a `progress` line repeating the current `stage` with `heartbeat: true` is sent whenever nothing was sent for 2 seconds, so lines normally come at least every 5 seconds. It comes from a thread and each line is written whole under a lock, so lines never mix. It needs Python's lock, so a single library call that holds that lock delays it (6 seconds in UniRig's skin pass on an RTX 5090); allow a minute. The Windows kit reports the longest silence per step and stops a release at 15 seconds.
 - **stderr** is a log for people. Never parse it.
 - **Exit code** 0: the last line is a `result`. 1: the last line is an `error`. 2: an `error` about the command line (`bad_arguments`). Anything else, or no final line, is a crash.
 
@@ -348,7 +348,7 @@ A `.npz` file of plain arrays, like the read file.
 | `parents` | J, int32 | each bone's parent, -1 for the one root |
 | `joints` | J×3 float | bone heads, in the model's own frame (the character fitted into a unit cube) |
 | `vertices` | N×3 float | the model's copy of the mesh, in that frame |
-| `skin` | N×J float | weights per vertex of `vertices`, in the order of `names`. Present in the final stage. |
+| `skin` | N×J float | weights per vertex of `vertices`, in the order of `names`, adding up to 1 for every vertex that has any. Present in the final stage. |
 | `vertices_read` | N×3 float | the same rows as `vertices`, with the model's preprocessing inverted into the read file's frame |
 | `joints_read` | J×3 float | the same bones as `joints` in the read file's frame, exact when a skeleton is kept |
 

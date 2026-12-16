@@ -44,7 +44,7 @@ The overlay holds scripts and text only. It is unzipped on top of the earlier ki
 | `engine-kit\run_engine_kit.py` | Runs every case through the launcher and writes the report and the zip. |
 | `engine-kit\expected.json` | Results of the earlier Windows round, to compare with. |
 
-After step 2 the kit's folder is laid out as the app will install the engine: the root holds `python\`, `engine\` and `ENGINE.json`, and the weights sit apart in `weights\skintokens` and `weights\unirig`.
+After step 2 the kit's folder is laid out as the app will install the engine: the root holds `python\`, `engine\` and `ENGINE.json`, and the weights sit apart in `weights\skintokens` and `weights\unirig`. When those three are in `package\` instead, as the Rig Editor check wants, `run_engine_kit.py` uses that folder, so one layout serves both checks: start it with `package\python\tools\python.exe`.
 
 ## Limits
 
@@ -92,7 +92,7 @@ Then, back in the normal PowerShell, `.\python\tools\python.exe kit\check.py off
 .\python\tools\python.exe engine-kit\run_engine_kit.py
 ```
 
-The snapshot keeps copies of `rig-engine\` and `engine-kit\` as they arrived. The run probes the card twice (`probe --light`, then a full probe that also reads every weight file and checks its SHA-256), then rigs, with seed 12345, each of `example_tira`, `mine_rodin`, `mine_trellis` (a skeleton is made) and `input\edited\example_tira_tail.fbx` (its own skeleton is kept), with both models, twice. Each `read`, `rig` and `write` is its own process inside `run-restricted.exe`, granted what the app will grant: the root (which here is the whole kit folder) and the character's folder or the model's weights folder (read), the work folder and, for `rig`, a CUDA cache folder (write). It passes the engine exactly the six variables the app's launcher passes (`SystemRoot`, `SystemDrive`, `windir`, `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`, `LOCALAPPDATA`) and nothing else. At the end a kill test starts SkinTokens' `rig` on mine_rodin, kills the launcher once generating has begun (as the app cancels), and checks that no engine process is left and the card's memory comes back. UniRig takes six steps where SkinTokens takes three (`rig-engine\PROTOCOL.md`, Sequences). Expect 30 to 60 minutes.
+The snapshot keeps copies of `rig-engine\` and `engine-kit\` as they arrived. The run probes the card twice (`probe --light`, then a full probe that also reads every weight file and checks its SHA-256), then rigs, with seed 12345, each of `example_tira`, `mine_rodin`, `mine_trellis` (a skeleton is made) and `input\edited\example_tira_tail.fbx` (its own skeleton is kept), with both models, twice. Each `read`, `rig` and `write` is its own process inside `run-restricted.exe`, granted what the app will grant: the root (`package\`, or the whole kit folder without one) and the character's folder or the model's weights folder (read), the work folder and, for `rig`, a CUDA cache folder (write). It passes the engine exactly the six variables the app's launcher passes (`SystemRoot`, `SystemDrive`, `windir`, `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`, `LOCALAPPDATA`) and nothing else. At the end a kill test starts SkinTokens' `rig` on mine_rodin, kills the launcher once generating has begun (as the app cancels), and checks that no engine process is left and the card's memory comes back. UniRig takes six steps where SkinTokens takes three (`rig-engine\PROTOCOL.md`, Sequences). Expect 30 to 60 minutes.
 
 Results go to `engine-kit-results\`: `report.md` and `report.json`, a log per step in `logs\`, and the rigged files in `work\`. The report gives, per step, ok or the error code, seconds, peak video memory (PyTorch's own count and the whole card's), bones, and the names outcome; and per character:
 
@@ -100,8 +100,8 @@ Results go to `engine-kit-results\`: `report.md` and `report.json`, a log per st
 - SkinTokens: the fingerprints against the earlier Windows round (`expected.json`); example_tira should give `f7e9bd28874e`, `12317e1749ed`, `d5e5f385049c`, `57da8e62d712`;
 - UniRig: the skeleton against the earlier round's (names, parents, largest joint move);
 - whether standard names matched, and whether the kept skeleton's names were kept;
-- per step, the launch time (from starting the launcher to the engine's first line, `starting`, which includes the launcher granting the folders) and the longest silence between lines (the heartbeat promises at most 5 seconds);
-- every line checked against the engine's `protocol.schema.json`;
+- per step, the launch time (from starting the launcher to the engine's first line, `starting`, which includes the launcher granting the folders) and the longest silence between lines (the engine aims for a line every few seconds, but a library can hold it up; the check fails past 15 seconds, and the app gives up at 60);
+- every line checked against the engine's `protocol.schema.json` (`schema_check.py`, because the packaged Python has no `jsonschema`);
 - the probes' times and the card memory they took, the weight files' sizes and SHA-256, and the longest path below the root in `python\` and `engine\`;
 - the kill test: processes left, card memory before, while generating and after, and what the work and cache folders hold;
 - that Blender was never loaded in a `rig` step and PyTorch never in `read` or `write`, checked twice: by the engine's own report, and by Python's `-X importtime` list of everything each process imported.

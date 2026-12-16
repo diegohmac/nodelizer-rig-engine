@@ -4,7 +4,7 @@ This is UniRig's run.py, predict path, line for line in the same order (so the r
 generators are used exactly as there), with these differences only:
   - the input is the read file, copied into a fresh folder as raw_data.npz (run.py: get_files and
     the extract step's output folder);
-  - the checkpoint is opened here with torch.load(weights_only=True), allowing python-box's Box only,
+  - the checkpoint is opened here with torch.load(weights_only=True), reading python-box's Box as a plain dict,
     and loaded into the system before predicting (run.py: Lightning loads it from ckpt_path);
   - Lightning gets logger=False and a scratch root folder, and no progress bar;
   - Exporter._export_fbx records its arguments instead of calling Blender (see capture.py).
@@ -35,6 +35,19 @@ def _load_yaml(path):
     path += ".yaml"
     with open(path, "r", encoding="utf-8") as handle:
         return Box(yaml.safe_load(handle))
+
+
+def _read_checkpoint(path):
+    """A checkpoint's tensors, through PyTorch's restricted loader.
+
+    The skin checkpoint's training settings, unused here, are python-box Boxes. The restricted loader
+    can't rebuild a Box (PyTorch 2.11 refuses even an allowed one), so each is read as an OrderedDict."""
+    from collections import OrderedDict
+
+    import torch
+
+    with torch.serialization.safe_globals([(OrderedDict, "box.box.Box")]):
+        return torch.load(path, map_location="cpu", weights_only=True)
 
 
 def _make_stash():
@@ -123,7 +136,6 @@ def rig(root, weights_folder, read_path, arrays, seed, stage, keep_skeleton, sta
             raise _kept_failure("UniRig needs a single root and every parent before its child", file_bones=file_bones)
 
     import lightning as L
-    from box import Box
 
     from src.data.asset import Asset
     from src.data.augment import AugmentAffine
@@ -198,8 +210,7 @@ def rig(root, weights_folder, read_path, arrays, seed, stage, keep_skeleton, sta
         # the checkpoint's path relative to UniRig's folder upstream, taken from the weights folder here
         checkpoint = weights_folder / download(task.get("resume_from_checkpoint", None))
         try:
-            with torch.serialization.safe_globals([Box]):
-                state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            state = _read_checkpoint(checkpoint)
             system.on_load_checkpoint(state)
             system.load_state_dict(state["state_dict"], strict=True)
         except Exception as error:

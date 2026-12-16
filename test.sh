@@ -21,7 +21,7 @@ if [ -f tests/data.env ]; then
   # shellcheck disable=SC1091
   source tests/data.env
 fi
-IMAGE="rig-engine-test:1"
+IMAGE="rig-engine-test:2"
 PLATFORM="linux/amd64"   # bpy 4.2.0 has a Linux wheel for x86_64 only
 DOWNLOADS="${RIG_DOWNLOADS_HOST:-$HERE/dist/downloads}"
 RUN="$HERE/dist/test-run"

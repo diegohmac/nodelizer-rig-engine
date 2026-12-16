@@ -313,6 +313,8 @@ def rig(root, weights_folder, read_path, arrays, seed, keep_skeleton, standard_n
         asset = result.asset
         joints, parents, vertices, skin = asset.joints, _parents(asset.parents), asset.vertices, asset.skin
         fingerprints["skin"] = fingerprint.fp(result.skin_pred)
+        # The model's own weights don't add up to 1 (its export scales them). The rig file's do.
+        skin = skin / np.maximum(skin.sum(axis=1, keepdims=True), 1e-8)
     _synchronize(torch, device)
 
     bones = len(parents)

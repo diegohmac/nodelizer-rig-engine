@@ -221,7 +221,7 @@ def run(folder, report):
     report["engine"] = engine
     if (engine.get("platform"), engine.get("protocol"), engine.get("engine_version")) != (
             "win32-x64", expected["protocol"], expected["engine_version"]):
-        raise ValueError("The package must contain the Windows protocol 2 engine, version 0.3.0")
+        raise ValueError(f"The package must contain the Windows protocol 2 engine, version {expected['engine_version']}")
 
     offline = subprocess.run([str(PYTHON), "-I", "-B", str(kit.ROOT / "kit" / "check.py"), "offline"],
                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
@@ -235,7 +235,9 @@ def run(folder, report):
     light = step("probe_light", ["probe", "--light", "--work", work], [], [work], logs)
     report["probe"] = {"light": light}
     card = light["last"].get("default_device")
-    if not light["passed"] or type(card) is not int:
+    if not light["passed"]:
+        raise RuntimeError(f"The light probe failed: {light.get('error') or light['schema_problems'][:2]}")
+    if type(card) is not int:
         raise RuntimeError("The light probe could not find a usable NVIDIA card")
     device = next(device for device in light["last"]["devices"] if device["index"] == card)
     report["card"] = dict(device, driver=light["last"].get("driver") or kit.smi("driver_version", card))

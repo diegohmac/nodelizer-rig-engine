@@ -9,6 +9,7 @@ in step.
 """
 import json
 import os
+import secrets
 import shutil
 import tempfile
 from pathlib import Path
@@ -218,8 +219,18 @@ def output_file(value, work, suffixes, what="output"):
 
 
 def scratch_folder(work, name):
-    """A fresh folder for one step's own temporary files, inside the work folder."""
-    return Path(tempfile.mkdtemp(prefix=f".{name}-", dir=work))
+    """A fresh folder for one step's own temporary files, inside the work folder.
+
+    Not tempfile.mkdtemp: it asks for mode 0o700, and since Python 3.11.10 Windows answers that with
+    permissions of the folder's own, for the person alone. The app's sandbox was granted the work folder,
+    so it couldn't write in there. A plain mkdir takes the work folder's permissions."""
+    while True:
+        folder = Path(work) / f".{name}-{secrets.token_hex(8)}"
+        try:
+            folder.mkdir()
+        except FileExistsError:
+            continue
+        return folder
 
 
 def check_code(model):

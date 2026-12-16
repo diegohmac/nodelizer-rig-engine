@@ -93,7 +93,7 @@ def skintokens():
 
         def predict_step(self, batch, *, skeleton_tokens):
             decoded = tokenizer.detokenize(ids=skeleton_tokens[0])
-            skin = batch["vertices"][0, :, :1] + torch.arange(len(decoded.parents))
+            skin = batch["vertices"][0, :, :1] + 1 + torch.arange(len(decoded.parents))
             return {"results": [SimpleNamespace(detokenize_output=decoded, skin_pred=skin)]}
 
     model = Model()
@@ -163,6 +163,7 @@ def skintokens():
         np.testing.assert_array_equal(moved["joints"], moved["matrix_local"][:, :3, 3])
         np.testing.assert_allclose(moved["joints"], base["joints"], atol=1e-4, rtol=0)
         np.testing.assert_allclose(moved["skin"], base["skin"], atol=1e-4, rtol=0)
+        np.testing.assert_allclose(moved["skin"].sum(axis=1), 1, atol=1e-5, rtol=0)
         np.testing.assert_allclose(moved["vertices_read"], VERTICES * 40 + SHIFT, atol=1e-5, rtol=0)
         automatic, _ = run(keep=True)
         np.testing.assert_array_equal(automatic["joints_read"], [[0, 0, 0], [0, 0, 0.14]])

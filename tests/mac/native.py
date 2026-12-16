@@ -14,6 +14,9 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from engine import ENGINE_VERSION  # noqa: E402
+
 PROFILE = REPO / "mac" / "rig-engine.sb"
 # What --report writes, under stable names (the release tooling reads it):
 REPORT_SHAPE = """
@@ -221,8 +224,8 @@ def run(args, report):
 
     heading("the root")
     manifest = json.loads((root / "ENGINE.json").read_text())
-    check((manifest.get("protocol"), manifest.get("engine_version")) == (2, "0.3.0"),
-          "ENGINE.json says protocol 2 and engine 0.3.0")
+    check((manifest.get("protocol"), manifest.get("engine_version")) == (2, ENGINE_VERSION),
+          f"ENGINE.json says protocol 2 and engine {ENGINE_VERSION}")
     check(manifest.get("platform") == "darwin-arm64", "ENGINE.json says darwin-arm64")
     check(manifest.get("models") == ["skintokens"], "ENGINE.json lists SkinTokens alone")
     check(manifest.get("python") == "python/bin/python3.11", "ENGINE.json names the Mac Python")

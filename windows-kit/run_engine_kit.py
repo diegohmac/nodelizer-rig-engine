@@ -7,8 +7,9 @@
 #   python engine-kit\run_engine_kit.py --report-only  the report and the zip from what has run
 #   python engine-kit\run_engine_kit.py --kill-test    only the kill test (it also runs after all cases)
 #
-# The kit's folder is laid out as the app's package root: python\, engine\ and ENGINE.json, with the
-# weights apart in weights\<model> (build_engine.py --root . --weights-out weights).
+# The app's package root (python\, engine\ and ENGINE.json) is the kit's package\ folder, or the kit's
+# folder itself when there is none. The weights are apart in weights\<model> (build_engine.py
+# --root . --weights-out weights).
 #
 # This script loads neither Blender nor PyTorch. It starts the launcher, which starts the engine.
 import argparse
@@ -24,12 +25,16 @@ import time
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # The kit starts Python with -I.
+from schema_check import Schema  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-PYTHON = ROOT / "python" / "tools" / "python.exe"
+PACKAGE = ROOT / "package" if (ROOT / "package" / "ENGINE.json").is_file() else ROOT
+PYTHON = PACKAGE / "python" / "tools" / "python.exe"
 LAUNCHER = ROOT / "run-restricted.exe"
-ENGINE = ROOT / "engine"
-ENGINE_JSON = ROOT / "ENGINE.json"
+ENGINE = PACKAGE / "engine"
+ENGINE_JSON = PACKAGE / "ENGINE.json"
 WEIGHTS = ROOT / "weights"
 SOURCE = ROOT / "rig-engine"
 INPUT = ROOT / "input"
@@ -37,6 +42,9 @@ OUT = ROOT / "engine-kit-results"
 SEED = 12345
 STEP_TIMEOUT = 45 * 60
 ZIP_LIMIT = 20 * 1024 * 1024
+# The heartbeat is every 2 seconds, held back while one library call keeps Python's lock: 6.1 s at most
+# in UniRig's skin pass on an RTX 5090. The app gives up after 60 s.
+LONGEST_SILENCE = 15
 
 CHARACTERS = {
     "example_tira": INPUT / "example_tira.glb",
@@ -67,18 +75,15 @@ _VALIDATOR = {}
 
 
 def schema_errors(event, *, engine=None):
-    """The engine's own protocol.schema.json, checked with the jsonschema package in the kit's Python."""
+    """What is wrong with a line by the engine's own protocol.schema.json (schema_check.py)."""
     folder = engine if engine is not None else ENGINE
     if folder not in _VALIDATOR:
         try:
-            from jsonschema import Draft202012Validator
-
-            schema = json.loads((folder / "protocol.schema.json").read_text(encoding="utf-8"))
-            _VALIDATOR[folder] = Draft202012Validator(schema)
+            _VALIDATOR[folder] = Schema(json.loads((folder / "protocol.schema.json").read_text(encoding="utf-8")))
         except Exception as error:
             _VALIDATOR[folder] = f"could not check the protocol schema: {error}"
     validator = _VALIDATOR[folder]
-    return [validator] if isinstance(validator, str) else [e.message[:200] for e in validator.iter_errors(event)]
+    return [validator] if isinstance(validator, str) else [e[:200] for e in validator.errors(event)]
 
 
 def sha256(path):
@@ -170,7 +175,7 @@ def run_step(label, args, reads, writes, logs, sandbox, on_line=None, *, package
              announce=True):
     """One engine step. Returns a record for the report. stdout is read line by line as it comes, to time
     the launch (start to the `starting` line, which includes the launcher granting the folders) and the
-    longest silence between lines (the heartbeat promises at most 5 seconds)."""
+    longest silence between lines (LONGEST_SILENCE)."""
     command = launch(args, reads, writes, sandbox, package=package, container=container)
     logs.mkdir(parents=True, exist_ok=True)
     lines, errors = [], []
@@ -261,7 +266,7 @@ def run_case(model, character, run, sandbox):
     def go(label, args, with_input=True, with_cache=False):
         # As the app grants them: the package root (python\ and engine\), the model file's folder for read
         # and write, the model's weights folder for rig; the work folder, and the cache folder for rig.
-        reads = [ROOT] + ([source.parent] if with_input else []) + ([weights] if with_cache else [])
+        reads = [PACKAGE] + ([source.parent] if with_input else []) + ([weights] if with_cache else [])
         record = run_step(label, args, reads, [work, cache] if with_cache else [work], logs, sandbox)
         steps.append(record)
         return record["ok"]
@@ -381,24 +386,42 @@ def guard_summary(cases):
             if step.get("first_line_is_starting") is False:
                 problems.append(f"{case['model']} {case['character']} {case['run']} {step['label']}: "
                                 "the first line was not `starting`")
-            if (step.get("longest_silence_seconds") or 0) > 5:
+            if (step.get("longest_silence_seconds") or 0) > LONGEST_SILENCE:
                 problems.append(f"{case['model']} {case['character']} {case['run']} {step['label']}: "
-                                f"{step['longest_silence_seconds']} s without a line (the protocol promises 5)")
+                                f"{step['longest_silence_seconds']} s without a line (at most {LONGEST_SILENCE})")
     return problems
 
 
 # ---- probes, the kill test, path lengths ----
+
+def run_problems(report):
+    """Everything in a report that fails the test, as the app's release check judges it."""
+    problems = [f"{c['model']} {c['character']} {c['run']} failed" for c in report["cases"] if not c["ok"]]
+    problems += [f"the {kind} probe failed" for kind, probe in report["probes"].items() if not probe["ok"]]
+    problems += [f"skintokens {row['character']}: another result for the same seed" for row in report["comparisons"]
+                 if row["model"] == "skintokens" and row.get("same_seed_same_fingerprints") is False]
+    kill = report["kill_test"]
+    if kill is not None:
+        if not kill.get("killed_during_generating"):
+            problems.append("the kill test did not get to kill the engine")
+        else:
+            if kill["processes_left"] != []:
+                problems.append(f"the kill test left processes: {kill['processes_left']}")
+            if kill["memory_back_within_seconds"] is None:
+                problems.append("the card's memory did not come back after the kill test")
+    return problems + report["guard_problems"]
+
 
 def run_probes(sandbox):
     work = OUT / "work" / "probe"
     work.mkdir(parents=True, exist_ok=True)
     logs = OUT / "logs" / "probe"
     found = {}
-    found["light"] = run_step("probe_light", ["probe", "--light", "--work", work], [ROOT], [work], logs, sandbox)
+    found["light"] = run_step("probe_light", ["probe", "--light", "--work", work], [PACKAGE], [work], logs, sandbox)
     weights = [f"{m}={WEIGHTS / m}" for m in MODELS]
     found["full"] = run_step("probe_full", ["probe", "--work", work, "--verify-weights",
                                             *[x for w in weights for x in ("--weights", w)]],
-                             [ROOT, *[WEIGHTS / m for m in MODELS]], [work], logs, sandbox)
+                             [PACKAGE, *[WEIGHTS / m for m in MODELS]], [work], logs, sandbox)
     return found
 
 
@@ -428,7 +451,7 @@ def kill_test(sandbox):
     logs = OUT / "logs" / "kill-test"
     source = CHARACTERS["mine_rodin"]
     read = run_step("read", ["read", "--model", "skintokens", "--input", source, "--output", work / "a.read.npz",
-                             "--work", work], [ROOT, source.parent], [work], logs, sandbox)
+                             "--work", work], [PACKAGE, source.parent], [work], logs, sandbox)
     report = {"read_ok": read["ok"], "memory_before_mb": CardWatch._used()}
     if not read["ok"]:
         return report
@@ -444,7 +467,7 @@ def kill_test(sandbox):
 
     rig = run_step("rig", ["rig", "--model", "skintokens", "--input", work / "a.read.npz", "--output",
                            work / "a.rig.npz", "--work", work, "--weights", WEIGHTS / "skintokens", "--cache", cache,
-                           "--seed", SEED], [ROOT, WEIGHTS / "skintokens"], [work, cache], logs, sandbox, on_line)
+                           "--seed", SEED], [PACKAGE, WEIGHTS / "skintokens"], [work, cache], logs, sandbox, on_line)
     report.update(killed_during_generating=bool(killed), memory_generating_mb=killed.get("memory_generating_mb"),
                   rig_exit=rig["exit"])
     if not killed:
@@ -622,7 +645,7 @@ def main():
         sac = f"could not read: {error}"
     report = {"card": f"{smi('name')} with {smi('memory.total')} MB", "driver": smi("driver_version"),
               "smart_app_control": sac, "engine": engine,
-              "python_longest_path": longest_relative(ROOT / "python") if (ROOT / "python").is_dir() else None,
+              "python_longest_path": longest_relative(PACKAGE / "python") if (PACKAGE / "python").is_dir() else None,
               "probes": probe, "kill_test": json.loads((OUT / "kill_test.json").read_text(encoding="utf-8"))
               if (OUT / "kill_test.json").exists() else None,
               "cases": cases, "comparisons": compare(cases, expected),
@@ -630,10 +653,13 @@ def main():
     write_report(report)
     changed = write_diffs()
     target = make_zip()
-    failed = [f"{c['model']} {c['character']} {c['run']}" for c in cases if not c["ok"]]
-    print(f"done: {len(cases) - len(failed)} of {len(cases)} cases ok; {changed} changed files as diffs; "
+    failed = sum(not c["ok"] for c in cases)
+    problems = run_problems(report)
+    print(f"done: {len(cases) - failed} of {len(cases)} cases ok; {changed} changed files as diffs; "
           f"report {OUT / 'report.md'}; zip {target} ({target.stat().st_size // 1024} KB)", flush=True)
-    return 1 if failed else 0
+    for problem in problems:
+        print(f"PROBLEM: {problem}", flush=True)
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":
