@@ -153,7 +153,7 @@ Two small config files fix the networks' shapes. They are not weights and ship i
 | Model | Path below the root | SHA-256 |
 | --- | --- | --- |
 | SkinTokens | `engine/models/skintokens/models/Qwen3-0.6B/config.json` | `660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd` |
-| UniRig | `engine/models/unirig/hf/opt-350m/config.json` | `3ec75df0e166476e342cf95226ba775d8155449a7b1e430728b3ca26b425e4ab` |
+| UniRig | `engine/models/unirig/hf/unirig-decoder/config.json` | `f53e20fad5aeb516be4863bbff250904e04731f7bb534ea78c141bf18de54289` |
 
 ## Cards
 

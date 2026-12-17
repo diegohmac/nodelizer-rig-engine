@@ -25,10 +25,6 @@ SOURCES = {
         "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/config.json",
         "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd",
         "code", "models/skintokens/models/Qwen3-0.6B/config.json"),
-    "opt-350m-config.json": (
-        "https://huggingface.co/facebook/opt-350m/resolve/08ab08cc4b72ff5593870b5d527cf4230323703c/config.json",
-        "3ec75df0e166476e342cf95226ba775d8155449a7b1e430728b3ca26b425e4ab",
-        "code", "models/unirig/hf/opt-350m/config.json"),
     "skintokens-grpo_1400.ckpt": (
         ST + "experiments/articulation_xl_quantization_256_token_4/grpo_1400.ckpt",
         "f4e4706a11cfb520cdde65156a0358545e4fbf8f36237aca01ea5e79d5cb5692",
@@ -45,6 +41,16 @@ SOURCES = {
         UR + "skin/articulation-xl/model.ckpt",
         "9d40cf42fb9d4c10d8b373d9f4f557c6fbbc5ebacae7ae6b3dce5a0d8a18bc33",
         "weights", "models/unirig/experiments/skin/articulation-xl/model.ckpt"),
+}
+
+# Our own settings files, below build/: where each goes in the engine folder.
+# unirig-decoder: the sizes of UniRig's skeleton network that its own settings leave to a file. UniRig names
+# Meta's config.json for OPT 350m, which is under a licence for non commercial research only, so it isn't
+# fetched or shipped. These are the sizes UniRig's own weights have (the number of heads, which weights don't
+# show, is in the OPT paper's table 1, arXiv 2205.01068). Every other value is the same as Transformers'
+# defaults or set by UniRig.
+OWN_CONFIGS = {
+    "configs/unirig-decoder.json": "models/unirig/hf/unirig-decoder/config.json",
 }
 
 # Where each code archive is unpacked in the engine folder.

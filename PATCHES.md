@@ -19,7 +19,7 @@ The rule was to drive the models from our own code (`engine/skintokens`, `engine
 | `st-npz-no-pickle` | skintokens/src/data/datapath.py | Its npz loader allowed pickle; plain arrays load the same without it. |
 | `st-unirig-npz-no-pickle` | skintokens/src/data/datapath.py | The second npz loader, the same change. |
 | `st-flash3-check-cpu` | skintokens/src/model/michelangelo/utils/misc.py | Michelangelo asked CUDA for the card's name when imported, which fails without one (processor, Mac); with a card the answer is unchanged. |
-| `ur-opt-local` | unirig/configs/model/unirig_ar_350m_1024_81920_float32.yaml | OPT's config is read from the engine folder, not the network (kit patch 5, made relative). |
+| `ur-opt-local` | unirig/configs/model/unirig_ar_350m_1024_81920_float32.yaml | The network's sizes are read from our own file in the engine folder, not Meta's on the network. |
 | `ur-opt-sdpa` | unirig/configs/model/unirig_ar_350m_1024_81920_float32.yaml | OPT runs on PyTorch's own attention (kit patch 6). |
 | `ur-ptv3-no-flash` | unirig/configs/model/unirig_skin.yaml | The mesh encoder (PTv3) takes its path without flash-attn (kit patch 7). |
 | `ur-ptv3-sdpa` | unirig/src/model/pointcept/models/PTv3Object.py | That path uses PyTorch's fused attention, which keeps the skin step's memory where it was (kit patch 8). |

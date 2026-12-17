@@ -111,7 +111,7 @@ def test_engine_folder_is_complete(engine):
     assert manifest["weights"] == WEIGHTS
     for rel in ("rigengine.py", "engine/cli.py", "standin/flash_attn/modules/mha.py", "LICENSE", "PROTOCOL.md",
                 "protocol.schema.json", "models/skintokens/models/Qwen3-0.6B/config.json",
-                "models/unirig/hf/opt-350m/config.json", "models/skintokens/LICENSE", "models/unirig/LICENSE",
+                "models/unirig/hf/unirig-decoder/config.json", "models/skintokens/LICENSE", "models/unirig/LICENSE",
                 "models/unirig/src/model/michelangelo/LICENSE"):
         assert (engine / rel).is_file(), rel
     for model, rel, _ in patches.REMOVALS:
@@ -154,9 +154,20 @@ def test_weights_lists_agree():
     for model, names in build_engine.WEIGHT_SOURCES.items():
         laid_out = {sources.SOURCES[n][3].split(f"models/{model}/", 1)[1]: sources.SOURCES[n][1] for n in names}
         assert laid_out == WEIGHTS[model]
-    for model, files in CONFIGS.items():
-        for rel, digest in files.items():
-            assert any(s[3] == f"models/{model}/{rel}" and s[1] == digest for s in sources.SOURCES.values())
+    configs = {where: digest for _, digest, kind, where in sources.SOURCES.values() if kind == "code" and where}
+    for name, where in sources.OWN_CONFIGS.items():
+        configs[where] = build_engine.sha256(REPO / "build" / name)
+    assert configs == {f"models/{model}/{rel}": digest for model, files in CONFIGS.items()
+                       for rel, digest in files.items()}
+
+
+def test_metas_opt_file_is_not_fetched_or_shipped(engine):
+    """Its licence allows non commercial research only (build/sources.py, OWN_CONFIGS)."""
+    assert not [url for url, *_ in sources.SOURCES.values() if "facebook" in url]
+    names = {"opt-350m", "OPTForCausalLM"}
+    assert not [p for p in engine.rglob("*.json") if any(n in p.as_posix() + p.read_text("utf-8") for n in names)]
+    config = json.loads((engine / "models/unirig/hf/unirig-decoder/config.json").read_text("utf-8"))
+    assert config == {"model_type": "opt", "ffn_dim": 4096, "num_attention_heads": 16, "num_hidden_layers": 24}
 
 
 def test_weights_build_needs_the_pinned_files(scratch):
@@ -206,7 +217,7 @@ def test_build_refuses_a_wrong_checksum(downloads, scratch):
     if fake.exists():
         shutil.rmtree(fake)
     fake.mkdir()
-    for name in ("skintokens.tar.gz", "qwen3-config.json", "opt-350m-config.json"):
+    for name in ("skintokens.tar.gz", "qwen3-config.json"):
         shutil.copyfile(downloads / name, fake / name)
     (fake / "unirig.tar.gz").write_bytes(b"not the reviewed archive")
     done = subprocess.run([sys.executable, str(REPO / "build" / "build_engine.py"), "--downloads", str(fake),

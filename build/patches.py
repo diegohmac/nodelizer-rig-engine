@@ -206,8 +206,8 @@ PATCHES = [
     # UniRig
     ("ur-opt-local", "unirig", "configs/model/unirig_ar_350m_1024_81920_float32.yaml",
      "pretrained_model_name_or_path: facebook/opt-350m",
-     "pretrained_model_name_or_path: ./hf/opt-350m",
-     "OPT's config is read from the engine folder, not the network (kit patch 5, made relative)."),
+     "pretrained_model_name_or_path: ./hf/unirig-decoder",
+     "The network's sizes are read from our own file in the engine folder, not Meta's on the network."),
     ("ur-opt-sdpa", "unirig", "configs/model/unirig_ar_350m_1024_81920_float32.yaml",
      "\n  _attn_implementation: flash_attention_2\n",
      "\n  _attn_implementation: sdpa\n",

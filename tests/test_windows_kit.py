@@ -196,11 +196,11 @@ def _lines():
            "skeleton": "kept", "names": "kept", "fingerprints": {"skin": "0" * 12}, "memory": memory,
            "python": "3.11", "torch": "2.11"}
     good = [
-        {**base, "type": "progress", "step": "read", "stage": "starting", "pid": 4, "engine_version": "0.3.1"},
+        {**base, "type": "progress", "step": "read", "stage": "starting", "pid": 4, "engine_version": "0.3.2"},
         {**base, "type": "progress", "step": "read", "stage": "starting", "heartbeat": True},
         {**base, "type": "progress", "step": "rig", "stage": "card", "device": 0, "card": "RTX", "free_bytes": 1,
          "total_bytes": 2, "capability": "cuda", "devices": 1},
-        {**base, **clean, "step": "probe", "engine_version": "0.3.1", "light": True, "devices": [
+        {**base, **clean, "step": "probe", "engine_version": "0.3.2", "light": True, "devices": [
             {"index": 0, "name": "RTX", "total_bytes": 5}], "default_device": None, "devices_from": "nvml",
          "python": "3.11", "models": {"unirig": {"needs_free_bytes": 1, "code": True, "verified": {
              "a.ckpt": {"present": True, "ok": True, "sha256": "a" * 64}}}}},

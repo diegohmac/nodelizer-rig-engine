@@ -1,0 +1,6 @@
+{
+  "model_type": "opt",
+  "ffn_dim": 4096,
+  "num_attention_heads": 16,
+  "num_hidden_layers": 24
+}

@@ -34,7 +34,7 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
 from patches import PATCHES, REMOVALS, apply_patches, apply_removals  # noqa: E402
-from sources import ARCHIVES, SKINTOKENS_COMMIT, SOURCES, UNIRIG_COMMIT  # noqa: E402
+from sources import ARCHIVES, OWN_CONFIGS, SKINTOKENS_COMMIT, SOURCES, UNIRIG_COMMIT  # noqa: E402
 
 # Our own files copied into the engine folder.
 OWN = ["rigengine.py", "engine", "standin", "LICENSE", "README.md", "PROTOCOL.md", "PATCHES.md", "THIRD_PARTY.md",
@@ -162,6 +162,11 @@ def build_engine(downloads, root, allow_fetch, platform="win32-x64", extra=None)
         for name, (_url, _digest, kind, where) in SOURCES.items():
             if kind == "code" and where is not None and _model_of(where) in carried:
                 link_or_copy(downloads / name, building / where)
+                print(f"placed             {where}", flush=True)
+        for name, where in OWN_CONFIGS.items():
+            if _model_of(where) in carried:
+                (building / where).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(HERE / name, building / where)
                 print(f"placed             {where}", flush=True)
         copy_own(building)
         length, path = longest_path(building, "engine")

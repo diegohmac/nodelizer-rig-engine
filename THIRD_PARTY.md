@@ -2,7 +2,7 @@
 
 The engine's own code (`rigengine.py`, `engine/`, `build/`, `tests/`, `windows-kit/`, and the flash-attn stand in in `standin/`) is under the GNU General Public License 3.0 (`LICENSE`).
 
-An engine folder also holds the two models' code, and each model's weights folder its weights, fetched from the pinned sources below and checked by SHA-256 before use (`build/sources.py`). Licence facts come from the Windows kit's table (`dist/rig-engine-test/README.md`, "What the kit runs, exactly"), from licence files and headers inside the archives, and for OPT's config and timm from their own pages at the pinned versions, read on the build computer.
+An engine folder also holds the two models' code, and each model's weights folder its weights, fetched from the pinned sources below and checked by SHA-256 before use (`build/sources.py`). Licence facts come from the Windows kit's table (`dist/rig-engine-test/README.md`, "What the kit runs, exactly"), from licence files and headers inside the archives, and for timm from its own pages at the pinned version, read on the build computer.
 
 ## Michelangelo's encoder, under GPL 3.0, in the rig step
 
@@ -19,8 +19,9 @@ Both models bundle the shape encoder from Michelangelo (github.com/NeuralCarver/
 | UniRig's weights: `experiments/skeleton/articulation-xl_quantization_256/model.ckpt` | VAST AI Research | huggingface.co/VAST-AI/UniRig | revision `36842e2b5947e9e60f89275b83208c8e74071c63` | `d8cf9b42d56e7bc316d293597ecf8c4c39a8631cdd44a261ecf388242fabd0f4` | MIT (kit table) |
 | UniRig's weights: `experiments/skin/articulation-xl/model.ckpt` | VAST AI Research | huggingface.co/VAST-AI/UniRig | revision `36842e2b5947e9e60f89275b83208c8e74071c63` | `9d40cf42fb9d4c10d8b373d9f4f557c6fbbc5ebacae7ae6b3dce5a0d8a18bc33` | MIT (kit table) |
 | Qwen3 0.6B's `config.json` (the network's shape only; no weights) | Alibaba Cloud (Qwen) | huggingface.co/Qwen/Qwen3-0.6B | revision `c1899de289a04d12100db370d81485cdf75e47ca` | `660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd` | Apache 2.0 (kit table) |
-| OPT 350m's `config.json` (the network's shape only; no weights) | Meta | huggingface.co/facebook/opt-350m | revision `08ab08cc4b72ff5593870b5d527cf4230323703c` | `3ec75df0e166476e342cf95226ba775d8155449a7b1e430728b3ca26b425e4ab` | "other", with "commercial: false": the model card (`README.md`) at that revision says so and names no licence text. It covers OPT's weights; whether it covers this config file (the network's sizes, no weights) is a question for a lawyer. |
 | timm's `DropPath`, copied into UniRig's `PTv3Object.py` by patch `ur-ptv3-no-timm` (17 lines) | Ross Wightman and the timm contributors (huggingface/pytorch-image-models) | github.com/huggingface/pytorch-image-models, tag `v1.0.31` (the version in the Windows kit) | 1.0.31 | in the kit's `requirements-win.txt` | Apache 2.0: its `LICENSE` at that tag and its PyPI entry. Apache 2.0 code may be combined into a GPL 3.0 work; the copy says where it came from. |
+
+UniRig's skeleton network is built on the OPT design, with the code in Transformers (Apache 2.0) and UniRig's own weights. UniRig's settings name Meta's `config.json` for OPT 350m, whose licence allows non commercial research only. The engine neither fetches nor ships that file: the three sizes needed from it are written in our own `build/configs/unirig-decoder.json`, which says the same as UniRig's weights and the OPT paper's table 1 (arXiv 2205.01068). No weights of OPT are used.
 
 ## Needed to run, not in this repository
 
